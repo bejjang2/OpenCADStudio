@@ -1,0 +1,1 @@
+Open CAD Studio는 GPL-3.0 라이선스를 따르는 자유 소프트웨어입니다 · [소스 코드](https://github.com/HakanSeven12/OpenCADStudio) · [다운로드](https://www.opencadstudio.com/download/) · [웹 앱](https://www.opencadstudio.com) · [토론](https://github.com/HakanSeven12/OpenCADStudio/discussions)

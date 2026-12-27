@@ -1,0 +1,6 @@
+---
+summary: `PLOTSTYLEEDITOR`와 같습니다.
+related: PLOTSTYLEEDITOR
+---
+
+`PLOTSTYLEPANEL`은 [`PLOTSTYLEEDITOR`](PLOTSTYLEEDITOR.md)를 실행합니다.

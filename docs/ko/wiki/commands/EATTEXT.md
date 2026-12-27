@@ -1,0 +1,6 @@
+---
+summary: `DATAEXTRACTION`과 같습니다.
+related: DATAEXTRACTION
+---
+
+`EATTEXT`는 [`DATAEXTRACTION`](DATAEXTRACTION.md)을 실행합니다.

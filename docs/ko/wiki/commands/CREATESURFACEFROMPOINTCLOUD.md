@@ -1,0 +1,6 @@
+---
+summary: SURFACEFROMPOINTCLOUD와 같습니다.
+related: SURFACEFROMPOINTCLOUD
+---
+
+포인트 클라우드의 점으로 TIN 서피스를 만듭니다. [`SURFACEFROMPOINTCLOUD`](SURFACEFROMPOINTCLOUD.md)를 참고하십시오.

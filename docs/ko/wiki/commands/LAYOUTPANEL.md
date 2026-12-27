@@ -1,0 +1,6 @@
+---
+summary: `LAYOUTMANAGER`와 같습니다.
+related: LAYOUTMANAGER
+---
+
+`LAYOUTPANEL`은 [`LAYOUTMANAGER`](LAYOUTMANAGER.md)를 실행합니다.

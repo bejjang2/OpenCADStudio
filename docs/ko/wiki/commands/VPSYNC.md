@@ -1,0 +1,6 @@
+---
+summary: `SYNCPVIEWPORTS`와 같습니다.
+related: SYNCPVIEWPORTS
+---
+
+`VPSYNC`는 [`SYNCPVIEWPORTS`](SYNCPVIEWPORTS.md)를 실행합니다.

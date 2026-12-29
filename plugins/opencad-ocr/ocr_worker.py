@@ -7,15 +7,22 @@ Protocol (`OCS_OCR_COMMAND="python3 plugins/opencad-ocr/ocr_worker.py"`):
            {
              "engine": "...",
              "warning": null | "...",
-             "words": [
+             "lines": [
                {"text": "...", "x": 10, "y": 20, "width": 80, "height": 18, "confidence": 95.0}
              ]
            }
 
-Backends tried in order:
-  1. rapidocr_onnxruntime (fast, lightweight ONNX PaddleOCR models supporting Korean/English)
-  2. paddleocr (PP-OCR with lang="korean")
-  3. tesseract CLI (`tesseract <png> stdout -l kor+eng --psm 11 tsv`, falling back to `eng`)
+Backends tried in order (override with `OCS_OCR_BACKEND`):
+  1. gemini (Google Gemini Vision via `google-genai` Interactions API; activates
+     when `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set and `google-genai` is installed)
+  2. rapidocr_onnxruntime (fast, lightweight ONNX PaddleOCR models supporting Korean/English)
+  3. paddleocr (PP-OCR with lang="korean")
+  4. tesseract CLI (`tesseract <png> stdout -l kor+eng --psm 11 tsv`, falling back to `eng`)
+
+Environment variables for Gemini Vision:
+  GEMINI_API_KEY / GOOGLE_API_KEY  API key (never hardcoded)
+  OCS_OCR_GEMINI_MODEL             Model ID (default: `gemini-helium`)
+  OCS_OCR_BACKEND                  Preferred backend (`gemini`, `rapidocr`, `paddleocr`, `tesseract`)
 
 All recognized text is normalized to Unicode NFC so Korean Hangul never splits
 into decomposed Jamo (NFD).
@@ -23,23 +30,208 @@ into decomposed Jamo (NFD).
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import unicodedata
 from typing import Any
+
+DEFAULT_GEMINI_MODEL = "gemini-helium"
+
+GEMINI_OCR_PROMPT = """You are a high-precision OCR engine for 2D architectural, civil, and mechanical CAD drawings in Korean (Hangul) and English.
+
+Extract EVERY visible text string in this drawing image: room names, titles, dimensions, leader notes, elevations, grid labels, and CAD symbols (such as Ø, ±, m², °, ×, 1/100, FL±0, R, C).
+
+Rules:
+- Keep Korean Hangul syllables exact and complete (standard NFC spelling, natural word spacing).
+- Keep numbers, units, and CAD symbols exact.
+- Return a TIGHT axis-aligned bounding box around ONLY the text characters (do NOT include nearby wall lines, borders, or dimension arrows).
+- Use normalized coordinates from 0 to 1000 relative to the full image (xmin, xmax left-to-right; ymin, ymax top-to-bottom).
+- Set `confidence` (0-100) honestly; use lower values (40-70) for blurry, skewed, or partially occluded text so the user can review them in CAD.
+- Respond with ONLY a valid JSON array — no markdown commentary outside the JSON:
+[
+  {"text": "1층 평면도", "ymin": 120, "xmin": 340, "ymax": 160, "xmax": 510, "confidence": 95}
+]
+If no text is visible, return []."""
 
 
 def nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text.strip())
 
 
-def try_rapidocr(image_path: str) -> dict[str, Any] | None:
+def read_png_dimensions(image_path: str) -> tuple[int, int]:
+    """Read `(width, height)` directly from a PNG IHDR chunk without extra deps."""
+    with open(image_path, "rb") as f:
+        header = f.read(24)
+    if len(header) == 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
+        width, height = struct.unpack(">II", header[16:24])
+        if width > 0 and height > 0:
+            return int(width), int(height)
+    raise ValueError(f"Unsupported or invalid PNG header in {image_path}")
+
+
+def _extract_json_array(raw_text: str) -> list[Any]:
+    """Parse a JSON array from model output, tolerating optional markdown fences."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+        cleaned = cleaned.strip()
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("[")
+        end = cleaned.rfind("]")
+        if start == -1 or end <= start:
+            raise ValueError(f"Gemini OCR response did not contain a JSON array: {raw_text[:200]!r}")
+        parsed = json.loads(cleaned[start : end + 1])
+
+    if isinstance(parsed, dict):
+        for key in ("lines", "words", "items", "results"):
+            if isinstance(parsed.get(key), list):
+                return parsed[key]
+        raise ValueError("Gemini OCR JSON object has no recognizable list field")
+    if not isinstance(parsed, list):
+        raise ValueError("Gemini OCR JSON response must be an array")
+    return parsed
+
+
+def parse_gemini_json(
+    raw_text: str,
+    img_width: int,
+    img_height: int,
+) -> list[dict[str, Any]]:
+    """Convert Gemini normalized `[0..1000]` text boxes to clamped pixel boxes."""
+    if img_width <= 0 or img_height <= 0:
+        return []
+    items = _extract_json_array(raw_text)
+    lines: list[dict[str, Any]] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_label = item.get("text") or item.get("label") or ""
+        text = nfc(str(raw_label))
+        if not text:
+            continue
+
+        # Accept either flat keys (`ymin/xmin/ymax/xmax`), `y/x/y2/x2`, or `box_2d`.
+        box_2d = item.get("box_2d")
+        if isinstance(box_2d, (list, tuple)) and len(box_2d) == 4:
+            ymin, xmin, ymax, xmax = box_2d
+        else:
+            ymin = item.get("ymin", item.get("y"))
+            xmin = item.get("xmin", item.get("x"))
+            ymax = item.get("ymax", item.get("y2"))
+            xmax = item.get("xmax", item.get("x2"))
+        if None in (ymin, xmin, ymax, xmax):
+            continue
+        try:
+            ny0, nx0, ny1, nx1 = float(ymin), float(xmin), float(ymax), float(xmax)
+        except (TypeError, ValueError):
+            continue
+
+        if ny0 > ny1:
+            ny0, ny1 = ny1, ny0
+        if nx0 > nx1:
+            nx0, nx1 = nx1, nx0
+
+        x0 = int(round(max(0.0, min(1000.0, nx0)) * img_width / 1000.0))
+        y0 = int(round(max(0.0, min(1000.0, ny0)) * img_height / 1000.0))
+        x1 = int(round(max(0.0, min(1000.0, nx1)) * img_width / 1000.0))
+        y1 = int(round(max(0.0, min(1000.0, ny1)) * img_height / 1000.0))
+        x0 = max(0, min(img_width - 1, x0))
+        y0 = max(0, min(img_height - 1, y0))
+        x1 = max(x0, min(img_width, x1))
+        y1 = max(y0, min(img_height, y1))
+        w = x1 - x0
+        h = y1 - y0
+        if w == 0 or h == 0:
+            continue
+
+        try:
+            conf = float(item.get("confidence", 90.0))
+        except (TypeError, ValueError):
+            conf = 90.0
+        conf = max(0.0, min(100.0, conf))
+
+        lines.append(
+            {
+                "text": text,
+                "x": x0,
+                "y": y0,
+                "width": w,
+                "height": h,
+                "confidence": conf,
+            }
+        )
+
+    return lines
+
+
+def try_gemini(image_path: str, explicit: bool = False) -> dict[str, Any] | None:
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        if explicit:
+            raise RuntimeError(
+                "GEMINI_API_KEY (or GOOGLE_API_KEY) environment variable is not set."
+            )
+        return None
+
+    try:
+        from google import genai  # type: ignore
+    except ImportError:
+        if explicit:
+            raise RuntimeError(
+                "The `google-genai` SDK is not installed. Run: pip install -U google-genai"
+            )
+        return None
+
+    model = os.environ.get("OCS_OCR_GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    img_width, img_height = read_png_dimensions(image_path)
+    with open(image_path, "rb") as f:
+        img_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+    client = genai.Client(api_key=api_key)
+    interaction = client.interactions.create(
+        model=model,
+        # Opt out of server-side storage to protect user CAD drawings.
+        store=False,
+        input=[
+            {"type": "image", "mime_type": "image/png", "data": img_b64},
+            {"type": "text", "text": GEMINI_OCR_PROMPT},
+        ],
+    )
+    raw_text = interaction.output_text or "[]"
+    lines = parse_gemini_json(raw_text, img_width, img_height)
+
+    warning: str | None = None
+    low_conf = sum(1 for item in lines if item["confidence"] < 75.0)
+    if low_conf:
+        warning = (
+            f"Gemini OCR flagged {low_conf} low-confidence text item(s); "
+            "run PDFCSVEXPORT to review them."
+        )
+
+    return {
+        "engine": f"gemini ({model})",
+        "warning": warning,
+        "lines": lines,
+    }
+
+
+def try_rapidocr(image_path: str, explicit: bool = False) -> dict[str, Any] | None:
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
     except ImportError:
+        if explicit:
+            raise RuntimeError("`rapidocr-onnxruntime` is not installed.")
         return None
 
     ocr = RapidOCR()
@@ -70,10 +262,12 @@ def try_rapidocr(image_path: str) -> dict[str, Any] | None:
     return {"engine": "rapidocr-onnxruntime", "warning": None, "lines": lines}
 
 
-def try_paddleocr(image_path: str) -> dict[str, Any] | None:
+def try_paddleocr(image_path: str, explicit: bool = False) -> dict[str, Any] | None:
     try:
         from paddleocr import PaddleOCR  # type: ignore
     except ImportError:
+        if explicit:
+            raise RuntimeError("`paddleocr` is not installed.")
         return None
 
     ocr = PaddleOCR(use_angle_cls=True, lang="korean", show_log=False)
@@ -141,9 +335,11 @@ def parse_tesseract_tsv(tsv: str) -> list[dict[str, Any]]:
     return words
 
 
-def try_tesseract(image_path: str) -> dict[str, Any] | None:
+def try_tesseract(image_path: str, explicit: bool = False) -> dict[str, Any] | None:
     exe = shutil.which("tesseract")
     if not exe:
+        if explicit:
+            raise RuntimeError("`tesseract` executable not found on PATH.")
         return None
     lang = os.environ.get("OCS_OCR_LANG", "kor+eng")
     proc = subprocess.run(
@@ -190,23 +386,42 @@ def main(argv: list[str]) -> int:
 
     preferred = os.environ.get("OCS_OCR_BACKEND", "").strip().lower()
     runners = [
+        ("gemini", try_gemini),
         ("rapidocr", try_rapidocr),
         ("paddleocr", try_paddleocr),
         ("tesseract", try_tesseract),
     ]
     if preferred:
-        runners.sort(key=lambda pair: 0 if pair[0] == preferred else 1)
+        matching = [pair for pair in runners if pair[0] == preferred]
+        if not matching:
+            sys.stderr.write(
+                f"Unknown OCS_OCR_BACKEND '{preferred}'. "
+                "Use one of: gemini, rapidocr, paddleocr, tesseract.\n"
+            )
+            return 2
+        try:
+            res = matching[0][1](image_path, explicit=True)
+        except Exception as exc:
+            sys.stderr.write(f"OCR backend '{preferred}' failed: {exc}\n")
+            return 1
+        sys.stdout.write(json.dumps(res, ensure_ascii=False))
+        sys.stdout.write("\n")
+        return 0
 
-    for _name, runner in runners:
-        res = runner(image_path)
+    for name, runner in runners:
+        try:
+            res = runner(image_path, explicit=False)
+        except Exception as exc:
+            sys.stderr.write(f"OCR backend '{name}' error: {exc}\n")
+            continue
         if res is not None:
             sys.stdout.write(json.dumps(res, ensure_ascii=False))
             sys.stdout.write("\n")
             return 0
 
     sys.stderr.write(
-        "No OCR backend available. Install `rapidocr-onnxruntime`, `paddleocr`, "
-        "or system `tesseract` + `tesseract-ocr-kor`.\n"
+        "No OCR backend available. Set `GEMINI_API_KEY` + install `google-genai`, "
+        "or install `rapidocr-onnxruntime`, `paddleocr`, or system `tesseract` + `tesseract-ocr-kor`.\n"
     )
     return 1
 

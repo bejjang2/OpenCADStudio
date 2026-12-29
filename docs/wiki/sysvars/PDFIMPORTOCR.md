@@ -10,7 +10,7 @@ related: PDFIMPORT, PDFIMPORTRASTERMODE, PDFIMPORTTRACESPLIT, RASTERTRACE
 | Value | Meaning |
 |---|---|
 | 0 | Do not run external OCR during raster tracing. |
-| 1 | Run out-of-process Korean/English OCR (`OCS_OCR_COMMAND` plugin worker such as `plugins/opencad-ocr/ocr_worker.py`, or system `tesseract -l kor+eng`), mask detected text bounding boxes before vector tracing, and place Unicode NFC `MTEXT` entities on `PDF_Text` / `RASTER_Text` (with `PDF Korean` style for Hangul). |
+| 1 | Run out-of-process Korean/English OCR (`OCS_OCR_COMMAND` plugin worker such as `plugins/opencad-ocr/ocr_worker.py` supporting Gemini Vision `gemini-helium`, RapidOCR, PaddleOCR, or system `tesseract -l kor+eng`), mask detected text bounding boxes before vector tracing, and place Unicode NFC `MTEXT` entities on `PDF_Text` / `RASTER_Text` (with `PDF Korean` style for Hangul). |
 
 ## Notes
 - Out-of-process OCR keeps the core binary and WASM web bundle free of large OCR models.

@@ -207,6 +207,7 @@ pub(crate) mod pdf_import;
 mod pdf_password;
 mod pdf_shx_text;
 mod pdf_underlay;
+pub(crate) mod raster_trace;
 pub(crate) mod plotvars;
 mod cloud_georeference;
 mod cloud_align;
@@ -1810,6 +1811,8 @@ inventory::submit!(crate::command::CommandRegistration {
         "PDFIMPORTFILTER",
         "PDFIMPORTLAYERS",
         "PDFIMPORTRASTERMODE",
+        "PDFIMPORTTRACESPLIT",
+        "PDFIMPORTOCR",
         "PDFIMPORTIMAGEPATH",
         "PDFSHXLAYER",
         "PDFSHXBESTFONT",

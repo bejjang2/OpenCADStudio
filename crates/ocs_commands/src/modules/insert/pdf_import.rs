@@ -91,6 +91,12 @@ pub struct PdfImportSettings {
     pub raster: bool,
     pub embed_images: bool,
     pub raster_mode: RasterMode,
+    /// Separate traced raster geometry into thick/thin layers using stroke-width
+    /// histogram classification (`PDF_Geometry_Thick` / `PDF_Geometry_Thin`).
+    pub split_width_layers: bool,
+    /// Run optional Korean/English OCR before tracing so text regions are masked
+    /// out and restored as editable NFC Hangul `MTEXT` entities.
+    pub ocr_text: bool,
     pub layers: ImportLayers,
     pub as_block: bool,
     pub join: bool,
@@ -108,6 +114,8 @@ impl Default for PdfImportSettings {
             raster: false,
             embed_images: false,
             raster_mode: RasterMode::Attach,
+            split_width_layers: false,
+            ocr_text: false,
             layers: ImportLayers::Pdf,
             as_block: false,
             join: true,

@@ -85,31 +85,62 @@ fn read_and_convert(job: &PdfImportJob, naming: &pdf_import::LayerNaming) -> Pdf
                 };
                 let mut skipped = false;
                 let mut truncated = false;
+                let mut ocr_notices: Vec<String> = Vec::new();
                 let placement_scale = underlay.x_scale.abs();
                 for image in import.images.drain(..) {
-                    match traced_raster(
+                    let ocr_res = if job.settings.ocr_text {
+                        match crate::modules::insert::raster_ocr::run_ocr_rgba(
+                            &image.rgba,
+                            image.width,
+                            image.height,
+                            None,
+                        ) {
+                            Ok(res) => Some(res),
+                            Err(err) => {
+                                ocr_notices.push(format!("PDFIMPORT OCR skipped: {err}"));
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match crate::app::commands::raster_trace::trace_image_import(
                         &image,
                         trace_mode,
                         job.settings.lineweights,
                         placement_scale,
+                        job.settings.split_width_layers,
+                        ocr_res.as_ref(),
                     ) {
-                        Ok((entities, was_truncated)) => {
-                            for entity in &entities {
-                                let layer = &entity.common().layer;
-                                if !import.layers.iter().any(|(name, _)| name == layer) {
-                                    import
-                                        .layers
-                                        .push((layer.clone(), document::types::Color::Index(7)));
+                        Ok(out) => {
+                            for (layer_name, color) in out.layers {
+                                if !import.layers.iter().any(|(name, _)| name == &layer_name) {
+                                    import.layers.push((layer_name, color));
                                 }
                             }
-                            import.entities.extend(entities);
-                            truncated |= was_truncated;
+                            if out.needs_korean_style
+                                && !import
+                                    .text_styles
+                                    .iter()
+                                    .any(|(name, _)| name == "PDF Korean")
+                            {
+                                import.text_styles.push((
+                                    "PDF Korean".to_string(),
+                                    pdf_import::font_file_for_hangul(),
+                                ));
+                            }
+                            ocr_notices.extend(out.warnings);
+                            import.entities.extend(out.entities);
+                            truncated |= out.truncated;
                         }
                         Err(error) => {
                             log::warn!("PDFIMPORT trace: {error}");
                             skipped = true;
                         }
                     }
+                }
+                for msg in ocr_notices {
+                    push_notice(msg);
                 }
                 if skipped {
                     push_notice(
@@ -806,159 +837,24 @@ fn embedded_raster(
     Ok(solids)
 }
 
-/// Trace a raster image from a PDF page into editable CAD entities (lines,
-/// arcs, circles, and polylines) placed using the image's world transform.
+/// Trace a raster image from a PDF page into editable CAD entities (test helper
+/// wrapping `raster_trace::trace_image_import` with default layer/OCR options).
+#[cfg(test)]
 fn traced_raster(
     image: &pdf_import::ImageImport,
     mode: ocs_raster_trace::TraceMode,
     apply_lineweights: bool,
     placement_scale: f64,
 ) -> Result<(Vec<document::EntityType>, bool), String> {
-    use document::entities::{Arc, Circle, Line, LwPolyline, LwVertex};
-    use document::types::{LineWeight, Vector2, Vector3};
-    use ocs_raster_trace::{trace_rgba, TraceOptions, TracedPrimitive};
-    use std::f64::consts::TAU;
-
-    let width = image.width as usize;
-    let height = image.height as usize;
-    let opts = TraceOptions {
+    let out = crate::app::commands::raster_trace::trace_image_import(
+        image,
         mode,
-        ..TraceOptions::default()
-    };
-    let traced = trace_rgba(&image.rgba, width, height, &opts).map_err(|e| e.to_string())?;
-    let layer = image
-        .layer
-        .strip_suffix("Images")
-        .map(|prefix| format!("{prefix}Geometry"))
-        .unwrap_or_else(|| image.layer.clone());
-
-    let to_world =
-        |x: f64, y: f64| image.insertion + image.u * x + image.v * (height as f64 - y);
-    let px_scale_u = image.u.length();
-    let px_scale_v = image.v.length();
-    let page_in_per_px = if placement_scale > 1e-9 {
-        px_scale_u / placement_scale
-    } else {
-        px_scale_u
-    };
-    let rot_u = image.u.y.atan2(image.u.x);
-    let ortho_uniform = px_scale_u > 1e-12
-        && (px_scale_u - px_scale_v).abs() <= px_scale_u * 1e-3
-        && image.u.dot(&image.v).abs() <= px_scale_u * px_scale_v * 1e-3;
-    // Detect whether the pixel y-down frame flips orientation relative to world.
-    let cross_z = image.u.x * image.v.y - image.u.y * image.v.x;
-    let lineweight_for = |width_px: f64| -> LineWeight {
-        if !apply_lineweights {
-            return LineWeight::ByLayer;
-        }
-        const STANDARD: [i16; 24] = [
-            0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140,
-            158, 200, 211,
-        ];
-        // Convert pixel stroke width to physical PDF page mm (1/100 mm units),
-        // independent of the drawing's placement scale factor.
-        let hundredths = width_px * page_in_per_px * 25.4 * 100.0;
-        let best = STANDARD
-            .iter()
-            .copied()
-            .min_by(|a, b| {
-                (*a as f64 - hundredths)
-                    .abs()
-                    .total_cmp(&(*b as f64 - hundredths).abs())
-            })
-            .unwrap_or(0);
-        LineWeight::Value(best)
-    };
-
-    let mut out = Vec::with_capacity(traced.primitives.len());
-    for prim in traced.primitives {
-        let mut entity = match prim {
-            TracedPrimitive::Line { a, b, width_px } => {
-                let mut l = Line::new();
-                l.start = to_world(a[0], a[1]);
-                l.end = to_world(b[0], b[1]);
-                l.common.line_weight = lineweight_for(width_px);
-                document::EntityType::Line(l)
-            }
-            TracedPrimitive::Polyline {
-                points,
-                closed,
-                width_px,
-            } => {
-                let mut pl = LwPolyline::new();
-                pl.is_closed = closed;
-                pl.elevation = image.insertion.z;
-                for p in points {
-                    let w = to_world(p[0], p[1]);
-                    pl.add_vertex(LwVertex::new(Vector2::new(w.x, w.y)));
-                }
-                pl.common.line_weight = lineweight_for(width_px);
-                document::EntityType::LwPolyline(pl)
-            }
-            TracedPrimitive::Circle {
-                center,
-                radius,
-                width_px,
-            } => {
-                if ortho_uniform {
-                    let c = to_world(center[0], center[1]);
-                    let mut circle = Circle::new();
-                    circle.center = Vector3::new(c.x, c.y, c.z);
-                    circle.radius = radius * px_scale_u;
-                    circle.common.line_weight = lineweight_for(width_px);
-                    document::EntityType::Circle(circle)
-                } else {
-                    let mut pl = LwPolyline::new();
-                    pl.is_closed = true;
-                    pl.elevation = image.insertion.z;
-                    for k in 0..48 {
-                        let a = TAU * k as f64 / 48.0;
-                        let w = to_world(center[0] + radius * a.cos(), center[1] + radius * a.sin());
-                        pl.add_vertex(LwVertex::new(Vector2::new(w.x, w.y)));
-                    }
-                    pl.common.line_weight = lineweight_for(width_px);
-                    document::EntityType::LwPolyline(pl)
-                }
-            }
-            TracedPrimitive::Arc {
-                center,
-                radius,
-                start_angle,
-                end_angle,
-                width_px,
-            } => {
-                if ortho_uniform && cross_z >= 0.0 {
-                    let c = to_world(center[0], center[1]);
-                    let mut arc = Arc::new();
-                    arc.center = Vector3::new(c.x, c.y, c.z);
-                    arc.radius = radius * px_scale_u;
-                    // Pixel space sweeps +theta (CW in y-down); mapping to
-                    // world y-up reverses direction, so swap & negate to keep
-                    // CAD's CCW start_angle -> end_angle convention exact.
-                    arc.start_angle = (rot_u - end_angle).rem_euclid(TAU);
-                    arc.end_angle = (rot_u - start_angle).rem_euclid(TAU);
-                    arc.common.line_weight = lineweight_for(width_px);
-                    document::EntityType::Arc(arc)
-                } else {
-                    let mut pl = LwPolyline::new();
-                    pl.elevation = image.insertion.z;
-                    let sweep = (end_angle - start_angle).rem_euclid(TAU);
-                    let steps = 24;
-                    for k in 0..=steps {
-                        let a = start_angle + sweep * k as f64 / steps as f64;
-                        let w = to_world(center[0] + radius * a.cos(), center[1] + radius * a.sin());
-                        pl.add_vertex(LwVertex::new(Vector2::new(w.x, w.y)));
-                    }
-                    pl.common.line_weight = lineweight_for(width_px);
-                    document::EntityType::LwPolyline(pl)
-                }
-            }
-        };
-        entity.common_mut().layer = layer.clone();
-        out.push(entity);
-    }
-
-    Ok((out, traced.truncated))
+        apply_lineweights,
+        placement_scale,
+        false,
+        None,
+    )?;
+    Ok((out.entities, out.truncated))
 }
 
 /// A file name suffix for an imported image, different per import.

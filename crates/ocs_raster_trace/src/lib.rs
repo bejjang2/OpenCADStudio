@@ -4,10 +4,24 @@
 //! corner (`x` right, `y` down). Callers map pixels to drawing coordinates
 //! using the image's placement transform.
 
+pub mod classify;
 pub mod fit;
 pub mod outline;
 pub mod preprocess;
 pub mod skeleton;
+
+pub use classify::{classify_stroke_widths, StrokeClass};
+
+/// Axis-aligned rectangle in top-left pixel coordinates masked to white before
+/// binarization and tracing (e.g., OCR-detected Korean/English text boxes so
+/// characters do not decompose into noisy strokes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaskRect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
 
 /// How foreground ink in a raster image is turned into CAD geometry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +55,8 @@ pub struct TraceOptions {
     pub max_pixels: usize,
     /// Cap output primitive count to protect drawing responsiveness.
     pub max_primitives: usize,
+    /// Pixel rectangles to mask out (paint white) before binarization/tracing.
+    pub mask_rects: Vec<MaskRect>,
 }
 
 impl Default for TraceOptions {
@@ -56,6 +72,7 @@ impl Default for TraceOptions {
             min_length_px: 3.0,
             max_pixels: 25_000_000,
             max_primitives: 65_536,
+            mask_rects: Vec::new(),
         }
     }
 }
@@ -85,6 +102,52 @@ pub enum TracedPrimitive {
         closed: bool,
         width_px: f64,
     },
+}
+
+impl TracedPrimitive {
+    /// Estimated stroke thickness in source image pixels.
+    pub fn width_px(&self) -> f64 {
+        match *self {
+            TracedPrimitive::Line { width_px, .. }
+            | TracedPrimitive::Arc { width_px, .. }
+            | TracedPrimitive::Circle { width_px, .. }
+            | TracedPrimitive::Polyline { width_px, .. } => width_px,
+        }
+    }
+
+    /// Approximate geometric length in source image pixels (used to weight
+    /// stroke-width histograms).
+    pub fn approx_length_px(&self) -> f64 {
+        use std::f64::consts::TAU;
+        match self {
+            TracedPrimitive::Line { a, b, .. } => (b[0] - a[0]).hypot(b[1] - a[1]),
+            TracedPrimitive::Circle { radius, .. } => TAU * radius.abs(),
+            TracedPrimitive::Arc {
+                radius,
+                start_angle,
+                end_angle,
+                ..
+            } => {
+                let sweep = (end_angle - start_angle).rem_euclid(TAU);
+                radius.abs() * sweep
+            }
+            TracedPrimitive::Polyline { points, closed, .. } => {
+                if points.len() < 2 {
+                    return 0.0;
+                }
+                let mut total = 0.0;
+                for w in points.windows(2) {
+                    total += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                }
+                if *closed {
+                    let a = points[points.len() - 1];
+                    let b = points[0];
+                    total += (b[0] - a[0]).hypot(b[1] - a[1]);
+                }
+                total
+            }
+        }
+    }
 }
 
 /// Result of tracing an RGBA raster image.
@@ -136,11 +199,17 @@ pub fn trace_rgba(
         return Err(TraceError::InvalidDimensions);
     }
 
-    let gray = preprocess::rgba_to_grayscale(rgba, width, height);
+    let mut gray = preprocess::rgba_to_grayscale(rgba, width, height);
+    if !opts.mask_rects.is_empty() {
+        preprocess::apply_mask_rects_gray(&mut gray, width, height, &opts.mask_rects);
+    }
     let mut binary = match opts.threshold {
         Some(t) => preprocess::binarize_fixed(&gray, width, height, t),
         None => preprocess::binarize_sauvola(&gray, width, height),
     };
+    if !opts.mask_rects.is_empty() {
+        preprocess::apply_mask_rects_binary(&mut binary, &opts.mask_rects);
+    }
     preprocess::remove_specks(&mut binary, opts.min_speck_pixels);
 
     let skew_angle_rad = if opts.deskew {
@@ -406,5 +475,115 @@ mod tests {
                 "orientation {idx}: arc flipped! actual_mid={actual_mid:?} expected={expected_mid:?} start={start_angle} end={end_angle}"
             );
         }
+    }
+
+    #[test]
+    fn mask_rects_suppress_text_region_while_keeping_outer_walls() {
+        let (w, h) = (180, 140);
+        let mut buf = white_canvas(w, h);
+        // Outer structural room rectangle.
+        draw_thick_rect(&mut buf, w, h, 20, 20, 160, 120, 5);
+        // Simulate Hangul character strokes sitting inside the room (x: 65..115, y: 55..85).
+        for y in 60..=80 {
+            set_px(&mut buf, w, h, 75, y as isize, 0);
+            set_px(&mut buf, w, h, 76, y as isize, 0);
+            set_px(&mut buf, w, h, 100, y as isize, 0);
+            set_px(&mut buf, w, h, 101, y as isize, 0);
+        }
+        for x in 70..=105 {
+            set_px(&mut buf, w, h, x as isize, 70, 0);
+            set_px(&mut buf, w, h, x as isize, 71, 0);
+        }
+
+        // Without masking, the text strokes produce extra primitives.
+        let unmasked = trace_rgba(
+            &buf,
+            w,
+            h,
+            &TraceOptions {
+                deskew: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(unmasked.primitives.len() > 1);
+
+        // With OCR text box masked, only the outer wall rectangle remains.
+        let masked = trace_rgba(
+            &buf,
+            w,
+            h,
+            &TraceOptions {
+                deskew: false,
+                mask_rects: vec![MaskRect {
+                    x: 62,
+                    y: 52,
+                    width: 56,
+                    height: 36,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            masked.primitives.len(),
+            1,
+            "expected only the outer wall after masking text, got {:?}",
+            masked.primitives
+        );
+    }
+
+    #[test]
+    fn classify_stroke_widths_splits_thick_and_thin_while_keeping_uniform_standard() {
+        let uniform = vec![
+            TracedPrimitive::Line {
+                a: [0.0, 0.0],
+                b: [100.0, 0.0],
+                width_px: 3.8,
+            },
+            TracedPrimitive::Line {
+                a: [0.0, 50.0],
+                b: [100.0, 50.0],
+                width_px: 4.2,
+            },
+        ];
+        assert_eq!(
+            classify_stroke_widths(&uniform),
+            vec![StrokeClass::Standard, StrokeClass::Standard]
+        );
+
+        let mixed = vec![
+            // Thick walls (~7 px)
+            TracedPrimitive::Line {
+                a: [0.0, 0.0],
+                b: [120.0, 0.0],
+                width_px: 7.2,
+            },
+            TracedPrimitive::Line {
+                a: [0.0, 80.0],
+                b: [120.0, 80.0],
+                width_px: 6.8,
+            },
+            // Thin dimension & extension lines (~1.8 px)
+            TracedPrimitive::Line {
+                a: [10.0, 10.0],
+                b: [110.0, 10.0],
+                width_px: 1.7,
+            },
+            TracedPrimitive::Line {
+                a: [10.0, 5.0],
+                b: [10.0, 20.0],
+                width_px: 2.0,
+            },
+        ];
+        assert_eq!(
+            classify_stroke_widths(&mixed),
+            vec![
+                StrokeClass::Thick,
+                StrokeClass::Thick,
+                StrokeClass::Thin,
+                StrokeClass::Thin,
+            ]
+        );
     }
 }

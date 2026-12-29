@@ -4752,6 +4752,14 @@ insert =
     .pdfui-raster-attach = Attach PNG
     .pdfui-raster-trace-centerline = Trace Centerline
     .pdfui-raster-trace-outline = Trace Outline
+    .pdfui-raster-split-width-layers = Split layers by line width
+    .pdfui-raster-ocr-text = Korean/English OCR (mask text)
+    .raster-calibrate-positive-length = Calibration length must be a positive number.
+    .raster-calibrate-invalid-factor = Computed scale factor is invalid.
+    .raster-calibrate-distinct-points = Calibration points must be distinct.
+    .raster-calibrate-first-point = RASTERCALIBRATE  Specify first calibration point  [__ocs_arg_count__ objects]:
+    .raster-calibrate-second-point = RASTERCALIBRATE  Specify second calibration point:
+    .raster-calibrate-actual-length = RASTERCALIBRATE  Specify actual length  [measured=__ocs_arg_d__]:
     .pdfui-embed-failed = Some PDF images could not be embedded.
     .pdfui-truetype-text = TrueType text
     .pdfui-solid-fills = Solid fills

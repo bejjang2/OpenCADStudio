@@ -1,0 +1,13 @@
+[plugin]
+id = "opencad.ocr"
+name = "Korean/English Drawing OCR"
+version = "0.1.0"
+description = "Out-of-process Korean/English (kor+eng) OCR worker for PDFIMPORT and RASTERTRACE text masking and NFC MTEXT restoration."
+author = "OpenCADStudio Contributors"
+license = "GPL-3.0-or-later"
+
+[ocr]
+protocol = "json-boxes-v1"
+entrypoint = "python3 ocr_worker.py"
+languages = ["kor", "eng"]
+backends = ["rapidocr-onnxruntime", "paddleocr", "tesseract"]

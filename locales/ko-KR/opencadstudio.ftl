@@ -4750,6 +4750,14 @@ insert =
     .pdfui-raster-attach = PNG 첨부
     .pdfui-raster-trace-centerline = 중심선 트레이싱
     .pdfui-raster-trace-outline = 윤곽선 트레이싱
+    .pdfui-raster-split-width-layers = 선폭별 레이어 자동 분리
+    .pdfui-raster-ocr-text = 한글/영문 OCR (문자 영역 마스킹)
+    .raster-calibrate-positive-length = 보정 길이는 0보다 큰 숫자여야 합니다.
+    .raster-calibrate-invalid-factor = 계산된 축척 배율이 올바르지 않습니다.
+    .raster-calibrate-distinct-points = 두 보정 기준점은 서로 달라야 합니다.
+    .raster-calibrate-first-point = RASTERCALIBRATE  첫 번째 보정 기준점 지정  [__ocs_arg_count__개 객체]:
+    .raster-calibrate-second-point = RASTERCALIBRATE  두 번째 보정 기준점 지정:
+    .raster-calibrate-actual-length = RASTERCALIBRATE  실제 길이 입력  [측정값=__ocs_arg_d__]:
     .pdfui-embed-failed = PDF의 일부 이미지를 DWG 파일에 포함하지 못했습니다.
     .pdfui-truetype-text = TrueType 문자
     .pdfui-solid-fills = 솔리드 채우기

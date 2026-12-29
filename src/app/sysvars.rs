@@ -2078,6 +2078,8 @@ pub(crate) const COMMAND_VARS: &[CommandVar] = &[
             "PDFIMPORTFILTER",
             "PDFIMPORTLAYERS",
             "PDFIMPORTRASTERMODE",
+            "PDFIMPORTTRACESPLIT",
+            "PDFIMPORTOCR",
         ],
         run: setvar_pdfimportmode,
     },
@@ -2583,6 +2585,8 @@ fn setvar_pdfimportmode(
         "PDFIMPORTMODE" => (settings.mode(), 31),
         "PDFIMPORTFILTER" => (settings.filter(), 15),
         "PDFIMPORTRASTERMODE" => (settings.effective_raster_mode().as_i16(), 3),
+        "PDFIMPORTTRACESPLIT" => (i16::from(settings.split_width_layers), 1),
+        "PDFIMPORTOCR" => (i16::from(settings.ocr_text), 1),
         _ => (settings.layers_value(), 2),
     };
     if let Some(value) = &value {
@@ -2596,6 +2600,8 @@ fn setvar_pdfimportmode(
                             settings.set_raster_mode(mode);
                         }
                     }
+                    "PDFIMPORTTRACESPLIT" => settings.split_width_layers = v != 0,
+                    "PDFIMPORTOCR" => settings.ocr_text = v != 0,
                     _ => {
                         settings.layers = [
                             ImportLayers::Pdf,

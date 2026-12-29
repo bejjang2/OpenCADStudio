@@ -44,6 +44,43 @@ pub fn rgba_to_grayscale(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
     gray
 }
 
+/// Paint OCR/excluded pixel boxes to pure white (`255`) before binarization
+/// so local adaptive thresholds around text regions stay clean.
+pub fn apply_mask_rects_gray(
+    gray: &mut [u8],
+    width: usize,
+    height: usize,
+    rects: &[crate::MaskRect],
+) {
+    for rect in rects {
+        if rect.width == 0 || rect.height == 0 || rect.x >= width || rect.y >= height {
+            continue;
+        }
+        let x1 = rect.x.saturating_add(rect.width).min(width);
+        let y1 = rect.y.saturating_add(rect.height).min(height);
+        for y in rect.y..y1 {
+            let row = y * width;
+            gray[row + rect.x..row + x1].fill(255);
+        }
+    }
+}
+
+/// Clear foreground pixels inside excluded boxes after binarization so adaptive
+/// window bleed near box edges cannot leave residual stroke fragments.
+pub fn apply_mask_rects_binary(img: &mut BinaryImage, rects: &[crate::MaskRect]) {
+    for rect in rects {
+        if rect.width == 0 || rect.height == 0 || rect.x >= img.width || rect.y >= img.height {
+            continue;
+        }
+        let x1 = rect.x.saturating_add(rect.width).min(img.width);
+        let y1 = rect.y.saturating_add(rect.height).min(img.height);
+        for y in rect.y..y1 {
+            let row = y * img.width;
+            img.fg[row + rect.x..row + x1].fill(false);
+        }
+    }
+}
+
 /// Fixed threshold binarization (dark pixels `< threshold` become foreground).
 pub fn binarize_fixed(gray: &[u8], width: usize, height: usize, threshold: u8) -> BinaryImage {
     let fg = gray.iter().map(|&v| v < threshold).collect();

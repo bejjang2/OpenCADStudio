@@ -148,6 +148,8 @@ pub enum PdfDialogMsg {
     Raster(bool),
     EmbedImages(bool),
     RasterMode(RasterMode),
+    SplitWidthLayers(bool),
+    OcrText(bool),
     Layers(ImportLayers),
     AsBlock(bool),
     Join(bool),
@@ -1567,6 +1569,24 @@ fn settings_cards<'a>(
         .wrap()
         .vertical_spacing(6);
         content_col = content_col.push(raster_modes);
+        if matches!(mode, RasterMode::TraceCenterline | RasterMode::TraceOutline) {
+            let trace_opts = row![
+                chip(
+                    t!("Split layers by line width").into_owned(),
+                    s.split_width_layers,
+                    msg(PdfDialogMsg::SplitWidthLayers(!s.split_width_layers))
+                ),
+                chip(
+                    t!("Korean/English OCR (mask text)").into_owned(),
+                    s.ocr_text,
+                    msg(PdfDialogMsg::OcrText(!s.ocr_text))
+                ),
+            ]
+            .spacing(6)
+            .wrap()
+            .vertical_spacing(6);
+            content_col = content_col.push(trace_opts);
+        }
     }
     let content = card(t!("PDF data to import").into_owned(), content_col);
     let layers = card(

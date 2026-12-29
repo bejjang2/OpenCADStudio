@@ -1312,6 +1312,8 @@ impl OpenCADStudio {
             | PdfDialogMsg::Raster(_)
             | PdfDialogMsg::EmbedImages(_)
             | PdfDialogMsg::RasterMode(_)
+            | PdfDialogMsg::SplitWidthLayers(_)
+            | PdfDialogMsg::OcrText(_)
             | PdfDialogMsg::Layers(_)
             | PdfDialogMsg::AsBlock(_)
             | PdfDialogMsg::Join(_)
@@ -1337,6 +1339,8 @@ impl OpenCADStudio {
                             });
                         }
                         PdfDialogMsg::RasterMode(m) => s.set_raster_mode(m),
+                        PdfDialogMsg::SplitWidthLayers(v) => s.split_width_layers = v,
+                        PdfDialogMsg::OcrText(v) => s.ocr_text = v,
                         PdfDialogMsg::Layers(v) => s.layers = v,
                         PdfDialogMsg::AsBlock(v) => s.as_block = v,
                         PdfDialogMsg::Join(v) => s.join = v,

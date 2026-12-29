@@ -29,6 +29,8 @@ pub mod pdf_csv;
 pub mod pdf_import;
 pub mod pdf_shx_text;
 pub mod picker;
+pub mod raster_calibrate;
+pub mod raster_ocr;
 mod snap_underlays;
 pub mod solid3d_cmds;
 pub mod tds_import;

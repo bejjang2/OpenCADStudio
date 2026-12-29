@@ -225,15 +225,19 @@ pub fn trace_rgba(rgba: &[u8], width: usize, height: usize, opts: &TraceOptions)
 
 ---
 
-### Component 5: Phase 3 — 확장 로드맵 (후속 PR)
+### Component 5 (구현 완료): Phase 3 — 한글 OCR 플러그인 · 2점 축척 보정 · `RASTERTRACE` · 선폭별 레이어 분리
 
-1. **한글/영문 OCR 플러그인 연동 (`plugins/` IPC 아키텍처 활용)**:
-   - 반드시 **한국어 모델(`kor+eng` 또는 한국어 사전 포함 PP-OCR/ONNX)** 지원
-   - OCR 결과를 NFC UTF-8로 정규화해 `PDF_Text` 레이어에 한글 폰트 `MTEXT`로 배치
-   - 인식된 문자 영역(바운딩 박스)을 트레이싱 **전**에 흰색으로 마스킹해 한글 자획(초성·중성·종성)이 지저분한 선으로 분해되는 현상 방지
-2. **2점 축척 보정(Calibration) UI**: 기준 두 점 선택 + 실제 길이(mm/m) 입력으로 스케일 일괄 보정
-3. **기존 `IMAGE` / `PDFATTACH` 대상 독립 명령(`RASTERTRACE`)**: `ocs_raster_trace` 재사용
-4. **선폭 히스토그램 기반 자동 레이어 분리**: 굵은 선(벽체/외곽선) vs 가는 선(치수/보조선/해치)
+1. **한글/영문 OCR 외부 프로세스 플러그인 연동 및 트레이싱 전 마스킹**:
+   - [`crates/ocs_raster_trace/src/lib.rs`](file:///home/antigravity/bejjang2/OpenCADStudio/crates/ocs_raster_trace/src/lib.rs) / [`preprocess.rs`](file:///home/antigravity/bejjang2/OpenCADStudio/crates/ocs_raster_trace/src/preprocess.rs): `TraceOptions::mask_rects` (`MaskRect`) 추가 — 이진화 전·후 문자 영역을 순수 흰색으로 마스킹해 한글 자획이 잡선으로 쪼개지는 현상 방지
+   - [`crates/ocs_commands/src/modules/insert/raster_ocr.rs`](file:///home/antigravity/bejjang2/OpenCADStudio/crates/ocs_commands/src/modules/insert/raster_ocr.rs): `OCS_OCR_COMMAND` JSON IPC 및 시스템 `tesseract -l kor+eng` TSV 파서, 한글 음절 간격 보정 줄 병합, Unicode NFC 정규화, `PDF_Text`/`RASTER_Text` + `PDF Korean` `MTEXT` 배치
+   - [`plugins/opencad-ocr/`](file:///home/antigravity/bejjang2/OpenCADStudio/plugins/opencad-ocr/README.md): 선택적 외부 프로세스 OCR 워커(`ocr_worker.py` — RapidOCR/PaddleOCR ONNX/Tesseract `kor+eng` 지원, 코어/WASM 번들 비대화 0)
+   - 시스템 변수 `PDFIMPORTOCR` (`0`/`1`) 및 `PDFIMPORT` 대화상자 칩 추가
+2. **2점 축척 보정(Calibration) 명령 (`RASTERCALIBRATE` / `CALIBRATESCALE`)**:
+   - [`crates/ocs_commands/src/modules/insert/raster_calibrate.rs`](file:///home/antigravity/bejjang2/OpenCADStudio/crates/ocs_commands/src/modules/insert/raster_calibrate.rs): 두 기준점 클릭(실시간 시안 측정선·동적 거리 표시) + 실제 길이 입력(산술식 `=3600` 지원) → `IMAGE`, `PDFATTACH`, 선·폴리라인·문자를 한 번의 `Undo`로 일괄 스케일 보정
+3. **기존 `IMAGE` / `PDFATTACH` 대상 독립 명령 (`RASTERTRACE`)**:
+   - [`src/app/commands/raster_trace.rs`](file:///home/antigravity/bejjang2/OpenCADStudio/src/app/commands/raster_trace.rs): `RASTERTRACE [CENTERLINE|OUTLINE] [SPLIT|NOSPLIT] [OCR|NOOCR]` — 이미 첨부된 래스터 이미지(`image_source::live_decode`) 및 PDF 언더레이(`pdf_raster::rasterize_page_at_dpi`)를 단일 `Undo` 단계로 벡터화
+4. **선폭 히스토그램 기반 자동 레이어 분리 (`PDFIMPORTTRACESPLIT`)**:
+   - [`crates/ocs_raster_trace/src/classify.rs`](file:///home/antigravity/bejjang2/OpenCADStudio/crates/ocs_raster_trace/src/classify.rs): 길이 가중 1D Otsu 임계치(`classify_stroke_widths`)로 굵은 벽체(`*_Thick`) vs 가는 치수/보조선(`*_Thin`) 자동 분리(균일 선폭 도면은 기본 레이어 유지)
 
 ---
 

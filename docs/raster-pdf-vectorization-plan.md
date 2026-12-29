@@ -234,7 +234,7 @@ pub fn trace_rgba(rgba: &[u8], width: usize, height: usize, opts: &TraceOptions)
 1. **한글/영문 OCR 외부 프로세스 플러그인 연동 및 트레이싱 전 마스킹**:
    - [`crates/ocs_raster_trace/src/lib.rs`](file:///home/antigravity/bejjang2/OpenCADStudio/crates/ocs_raster_trace/src/lib.rs) / [`preprocess.rs`](file:///home/antigravity/bejjang2/OpenCADStudio/crates/ocs_raster_trace/src/preprocess.rs): `TraceOptions::mask_rects` (`MaskRect`) 추가 — 이진화 전·후 문자 영역을 순수 흰색으로 마스킹해 한글 자획이 잡선으로 쪼개지는 현상 방지
    - [`crates/ocs_commands/src/modules/insert/raster_ocr.rs`](file:///home/antigravity/bejjang2/OpenCADStudio/crates/ocs_commands/src/modules/insert/raster_ocr.rs): `OCS_OCR_COMMAND` JSON IPC 및 시스템 `tesseract -l kor+eng` TSV 파서, 한글 음절 간격 보정 줄 병합, Unicode NFC 정규화, `PDF_Text`/`RASTER_Text` + `PDF Korean` `MTEXT` 배치
-   - [`plugins/opencad-ocr/`](file:///home/antigravity/bejjang2/OpenCADStudio/plugins/opencad-ocr/README.md): 선택적 외부 프로세스 OCR 워커(`ocr_worker.py` — RapidOCR/PaddleOCR ONNX/Tesseract `kor+eng` 지원, 코어/WASM 번들 비대화 0)
+   - [`plugins/opencad-ocr/`](file:///home/antigravity/bejjang2/OpenCADStudio/plugins/opencad-ocr/README.md): 선택적 외부 프로세스 OCR 워커(`ocr_worker.py` — 기본 로컬 오프라인 RapidOCR/PaddleOCR/Tesseract `kor+eng` + 명시적 opt-in Gemini Vision `gemini-helium` 및 하이브리드 크롭 보정 지원, `store=False`, 코어/WASM 번들 비대화 0)
    - 시스템 변수 `PDFIMPORTOCR` (`0`/`1`) 및 `PDFIMPORT` 대화상자 칩 추가
 2. **2점 축척 보정(Calibration) 명령 (`RASTERCALIBRATE` / `CALIBRATESCALE`)**:
    - [`crates/ocs_commands/src/modules/insert/raster_calibrate.rs`](file:///home/antigravity/bejjang2/OpenCADStudio/crates/ocs_commands/src/modules/insert/raster_calibrate.rs): 두 기준점 클릭(실시간 시안 측정선·동적 거리 표시) + 실제 길이 입력(산술식 `=3600` 지원) → `IMAGE`, `PDFATTACH`, 선·폴리라인·문자를 한 번의 `Undo`로 일괄 스케일 보정
@@ -321,3 +321,19 @@ pub fn trace_rgba(rgba: &[u8], width: usize, height: usize, opts: &TraceOptions)
    - `traced_raster()`에서 `placement_scale`로 나누어 1:100 대축척 도면에서도 선폭이 `2.11 mm`로 포화되지 않도록 보정
    - `pdf_dialogs.rs`에서 `.width(Fill)` `segmented()` 중첩 레이아웃 오류를 전용 래핑 칩 행으로 교체
 
+---
+
+## Phase 4 (구현 완료): Windows 스캔 PDF 수정 반영 · 결정론 · 로컬 우선 OCR 보안 · 하이브리드 보정 · 한국어 위키
+
+1. **원격 `8e2d90ab` (Windows 스캔 PDF/한글 OCR 수정) 통합**:
+   - `pdf_image.rs`(1비트 마스크·타일 분할 스캔 병합), `solids.rs`(속이 찬 점·화살촉 `HATCH` 보존 + 선 끝 연장), `trace_reduced()`(2,500만 픽셀 초과 축소 트레이싱), Windows UTF-8 파이프(`PYTHONUTF8=1`, `CREATE_NO_WINDOW`, `stdout/stderr.reconfigure(encoding="utf-8")`), `rapidocr` 한국어 `PPOCRV5` 설정, RGB8 흰 배경 합성 및 `fit_to_ink` 박스 보정을 모두 유지·검증했습니다.
+2. **결정론 강화 (`crates/ocs_raster_trace/src/solids.rs`)**:
+   - `thickest_first` 정렬 동률 기준(`.then_with(|| a.cmp(&b))`) 추가 및 `meet()`의 `HashMap` → `BTreeMap` 교체로 `outline.rs`와 동일하게 100% 결정적 출력을 보장합니다.
+3. **로컬 우선 OCR 보안 기본값 및 하이브리드 OCR (`plugins/opencad-ocr/ocr_worker.py`)**:
+   - `OCS_OCR_BACKEND` 미지정 시 **로컬 엔진만**(`rapidocr` → `paddleocr` → `tesseract` → `rapidocr-onnxruntime`) 실행되도록 변경해, `GEMINI_API_KEY`가 있어도 도면이 외부로 자동 전송되지 않습니다.
+   - `OCS_OCR_BACKEND=hybrid` 추가: 로컬 엔진의 정확한 픽셀 좌표를 유지한 채 신뢰도 미만(`OCS_OCR_HYBRID_THRESHOLD`, 기본 `80`)·깨진 자모·특수기호(`Ø`, `±`, `°`, `㎡`) 크롭만 Gemini Vision(`gemini-helium`, `store=False`)으로 재판독하며, 비텍스트 기호로 확인된 항목은 제외합니다.
+4. **기호→문자 오탐지 필터 & `PDFCSVEXPORT` 검수 안내 연결**:
+   - `raster_ocr.rs`의 `is_plausible_ocr_text()`로 극소 박스(`width < 3 || height < 3`), 극단적 종횡비, 영숫자/한글이 없는 기호·선분 단독 토큰을 필터링합니다.
+   - 낮은 신뢰도 OCR 항목(`< 75%`)과 `ToUnicode CMap` 누락 글리프 경고 시 `PDFCSVEXPORT` 수동 검수 안내를 표시합니다.
+5. **한국어 위키 문서 보강 (`docs/ko/wiki/`)**:
+   - 신규 명령어(`RASTERTRACE`, `RASTERCALIBRATE`, `PDFCSVEXPORT`, `PDFCSVIMPORT`) 및 시스템 변수(`PDFIMPORTRASTERMODE`, `PDFIMPORTTRACESPLIT`, `PDFIMPORTOCR`) 한국어 위키 7종을 추가하고, `docs/ko/wiki/commands/PDFIMPORT.md`·목차(`README.md`)를 갱신했습니다.

@@ -244,6 +244,18 @@ pub(crate) fn trace_image_import(
             warnings.push(w.clone());
         }
         if !res.lines.is_empty() {
+            let low_conf = res
+                .lines
+                .iter()
+                .filter(|l| l.confidence < raster_ocr::LOW_CONFIDENCE_THRESHOLD)
+                .count();
+            if low_conf > 0 && !warnings.iter().any(|w| w.contains("PDFCSVEXPORT")) {
+                warnings.push(format!(
+                    "OCR ({}) flagged {low_conf} low-confidence text item(s) (< {:.0}%); run PDFCSVEXPORT to review and edit them.",
+                    res.engine,
+                    raster_ocr::LOW_CONFIDENCE_THRESHOLD
+                ));
+            }
             let (texts, ko) = raster_ocr::ocr_lines_to_mtext(&res.lines, image, &text_layer);
             if !texts.is_empty() {
                 record_layer(&text_layer, Color::Index(7));
@@ -866,5 +878,56 @@ mod tests {
             panic!("image missing after undo");
         };
         assert!((orig_img.u_vector.x - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn low_confidence_ocr_emits_pdfcsvexport_review_notice() {
+        let image = ImageImport {
+            rgba: vec![255; 80 * 40 * 4],
+            width: 80,
+            height: 40,
+            insertion: Vector3::ZERO,
+            u: Vector3::new(1.0, 0.0, 0.0),
+            v: Vector3::new(0.0, 1.0, 0.0),
+            layer: "PDF_Images".to_string(),
+        };
+        let ocr = OcrPageResult {
+            lines: vec![
+                raster_ocr::OcrLine {
+                    text: "주방".to_string(),
+                    x: 10,
+                    y: 10,
+                    width: 24,
+                    height: 14,
+                    confidence: 62.0,
+                },
+                raster_ocr::OcrLine {
+                    text: "거실".to_string(),
+                    x: 40,
+                    y: 10,
+                    width: 24,
+                    height: 14,
+                    confidence: 95.0,
+                },
+            ],
+            engine: "rapidocr (korean)".to_string(),
+            warning: None,
+        };
+        let out = trace_image_import(
+            &image,
+            ocs_raster_trace::TraceMode::Centerline,
+            false,
+            1.0,
+            false,
+            Some(&ocr),
+        )
+        .expect("trace succeeds");
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("1 low-confidence") && w.contains("PDFCSVEXPORT")),
+            "expected PDFCSVEXPORT notice, got {:?}",
+            out.warnings
+        );
     }
 }

@@ -378,6 +378,9 @@ Open CAD Studio 시스템 변수 **470개**의 한국어 매뉴얼 색인입니�
 | [`PDFIMPORTIMAGEPATH`](PDFIMPORTIMAGEPATH.md) | PDFIMPORT가 추출한 래스터 이미지를 저장할 폴더를 설정합니다. | 저장 안 함 | PDF Images(PDF 파일 옆의 폴더) |
 | [`PDFIMPORTLAYERS`](PDFIMPORTLAYERS.md) | PDFIMPORT가 가져온 객체를 배치할 레이어를 설정합니다. | 저장 안 함 | 0(PDF 레이어) |
 | [`PDFIMPORTMODE`](PDFIMPORTMODE.md) | PDFIMPORT가 가져온 객체를 만드는 방법을 설정합니다. 옵션마다 비트 하나를 사용합니다. | 저장 안 함 | 6(선가중치 적용, 세그먼트 결합) |
+| [`PDFIMPORTOCR`](PDFIMPORTOCR.md) | 래스터 트레이싱 전에 선택적 한글/영문 OCR을 실행해 문자 영역을 마스킹하고 편집 가능한 MTEXT로 복원할지 설정합니다. | 저장 안 함 | 0(꺼짐) |
+| [`PDFIMPORTRASTERMODE`](PDFIMPORTRASTERMODE.md) | PDFIMPORT가 PDF 페이지의 래스터 이미지를 처리하는 방식을 설정합니다. | 저장 안 함 | 0(PNG 파일 첨부) |
+| [`PDFIMPORTTRACESPLIT`](PDFIMPORTTRACESPLIT.md) | 래스터 트레이싱 결과를 선폭 기준으로 굵은/가는 CAD 레이어로 자동 분리할지 설정합니다. | 저장 안 함 | 0(단일 형상 레이어) |
 | [`PDFOSNAP`](PDFOSNAP.md) | 객체 스냅이 PDF 언더레이 안의 형상을 찾을지 여부를 제어합니다. | 저장 안 함 | 1(켜짐) |
 | [`PDFSHXBESTFONT`](PDFSHXBESTFONT.md) | PDFSHXTEXT가 모든 글꼴을 비교하여 가장 잘 맞는 글꼴을 사용할지 여부를 제어합니다. | 프로그램 설정 | 0(꺼짐) |
 | [`PDFSHXLAYER`](PDFSHXLAYER.md) | PDF 문자 인식으로 만든 문자를 배치할 레이어를 설정합니다. | 프로그램 설정 | ON (1) |

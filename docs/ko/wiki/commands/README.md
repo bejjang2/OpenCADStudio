@@ -634,6 +634,8 @@ Open CAD Studio 명령어 **820개**의 한국어 매뉴얼 색인입니다. 영
 | [`PDFADJUST`](PDFADJUST.md) | PDF 언더레이의 페이드, 대비, 단색 표시를 조정합니다. |
 | [`PDFATTACH`](PDFATTACH.md) | PDF 파일의 한 페이지 이상을 도면에 언더레이로 부착합니다. |
 | [`PDFCLIP`](PDFCLIP.md) | PDF 언더레이를 경계에 맞춰 자르거나, 자르기 경계를 켜고 끄거나 제거하거나 교체합니다. |
+| [`PDFCSVEXPORT`](PDFCSVEXPORT.md) | 도면 객체(선택 영역 또는 전체 도면)를 수동 검수·보정용 UTF-8 BOM CSV 테이블로 내보냅니다. |
+| [`PDFCSVIMPORT`](PDFCSVIMPORT.md) | CSV 검수/재정의 테이블을 읽어 CAD 객체를 유지·수정·삭제·추가하고 단일 Undo 단계로 원자적 반영합니다. |
 | [`PDFIMPORT`](PDFIMPORT.md) | PDF 언더레이나 PDF 파일의 벡터 내용을 도면 객체로 변환합니다. |
 | [`PDFSHXTEXT`](PDFSHXTEXT.md) | 가져온 PDF 형상에서 SHX 글꼴 획으로 그려진 문자를 인식하여 여러 줄 문자로 바꿉니다. |
 | [`PEDIT`](PEDIT.md) | 2D 폴리라인과 다각형 메시를 편집하고, 선과 호를 폴리라인으로 바꿉니다. |
@@ -710,6 +712,8 @@ Open CAD Studio 명령어 **820개**의 한국어 매뉴얼 색인입니다. 영
 
 | 명령어 | 설명 |
 |---|---|
+| [`RASTERCALIBRATE`](RASTERCALIBRATE.md) | 알려진 두 기준점과 실제 길이를 사용해 선택한 이미지, PDF 언더레이, 트레이싱된 도면 형상의 축척을 보정합니다. |
+| [`RASTERTRACE`](RASTERTRACE.md) | 부착된 IMAGE 또는 PDF 언더레이 객체를 편집 가능한 CAD 선, 호, 원, 폴리라인 및 선택적 OCR MTEXT로 직접 벡터화합니다. |
 | [`RAY`](RAY.md) | 한 점에서 시작하여 한 방향으로 끝없이 이어지는 선인 광선을 그립니다. |
 | [`REBUILDCORRIDOR`](REBUILDCORRIDOR.md) | 선형, 종단, 어셈블리로 코리더를 다시 계산하고 그립니다. |
 | [`RECT`](RECT.md) | 두 반대 구석을 지정하여 직사각형을 닫힌 폴리라인으로 그립니다. 필요하면 모따기, 모깎기, 회전, 폭, 고도, 두께를 적용할 수 있습니다. |

@@ -202,5 +202,123 @@ class TestStandardOutput(unittest.TestCase):
         self.assertEqual(json.loads(done.stdout.decode("utf-8"))["lines"][0]["text"], "연동도표 é")
 
 
+class TestLocalFirstAndHybridOcr(unittest.TestCase):
+    def test_auto_mode_never_calls_gemini_even_with_api_key(self) -> None:
+        local = {
+            "engine": "rapidocr (korean)",
+            "warning": None,
+            "lines": [{"text": "거실", "x": 10, "y": 10, "width": 40, "height": 20, "confidence": 96.0}],
+        }
+        with tempfile.TemporaryDirectory() as d:
+            image = os.path.join(d, "plan.png")
+            write_minimal_png(image, 100, 80)
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "dummy-key"}, clear=True), \
+                    mock.patch.object(ocr_worker, "try_gemini", side_effect=AssertionError("gemini must not auto-run")), \
+                    mock.patch.object(ocr_worker, "try_rapidocr", return_value=local), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(ocr_worker.main(["ocr_worker.py", image]), 0)
+        parsed = json.loads(out.getvalue())
+        self.assertEqual(parsed["engine"], "rapidocr (korean)")
+        self.assertEqual(parsed["lines"][0]["text"], "거실")
+
+    def test_hybrid_keeps_local_boxes_refines_low_conf_and_drops_symbol_noise(self) -> None:
+        local = {
+            "engine": "rapidocr (korean)",
+            "warning": None,
+            "lines": [
+                {"text": "거실", "x": 10, "y": 10, "width": 40, "height": 20, "confidence": 97.0},
+                {"text": "평\u1106\u1167\u11ab", "x": 10, "y": 40, "width": 60, "height": 22, "confidence": 61.0},
+                {"text": "O", "x": 80, "y": 40, "width": 18, "height": 18, "confidence": 55.0},
+                {"text": "φ150", "x": 100, "y": 10, "width": 50, "height": 20, "confidence": 92.0},
+            ],
+        }
+        captured: dict[str, object] = {}
+
+        class FakeInteraction:
+            output_text = json.dumps(
+                [
+                    {"id": 1, "text": "평면도", "confidence": 95},
+                    {"id": 2, "text": "", "confidence": 98},
+                    {"id": 3, "text": "Ø150", "confidence": 94},
+                ],
+                ensure_ascii=False,
+            )
+
+        class FakeInteractions:
+            def create(self, **kwargs):
+                captured.update(kwargs)
+                return FakeInteraction()
+
+        class FakeClient:
+            def __init__(self, api_key: str) -> None:
+                captured["api_key"] = api_key
+                self.interactions = FakeInteractions()
+
+        fake_genai = types.ModuleType("google.genai")
+        fake_genai.Client = FakeClient  # type: ignore[attr-defined]
+        fake_google = types.ModuleType("google")
+        fake_google.genai = fake_genai  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as d:
+            image = os.path.join(d, "plan.png")
+            write_minimal_png(image, 200, 100)
+            env = {
+                "GEMINI_API_KEY": "test-dummy-key",
+                "OCS_OCR_GEMINI_MODEL": "gemini-helium",
+                "OCS_OCR_HYBRID_THRESHOLD": "80",
+            }
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.dict(sys.modules, {"google": fake_google, "google.genai": fake_genai}), \
+                    mock.patch.object(ocr_worker, "try_rapidocr", return_value=local):
+                res = ocr_worker.try_hybrid(image, explicit=True)
+
+        assert res is not None
+        self.assertEqual(res["engine"], "hybrid (rapidocr (korean) + gemini:gemini-helium)")
+        self.assertEqual(captured["model"], "gemini-helium")
+        self.assertIs(captured["store"], False)
+        # Sent only 3 crops (id 1, 2, 3), NOT high-confidence "거실".
+        crop_inputs = [x for x in captured["input"] if x.get("type") == "image"]  # type: ignore[index]
+        self.assertEqual(len(crop_inputs), 3)
+        self.assertEqual(len(res["lines"]), 3)
+        self.assertEqual(res["lines"][0]["text"], "거실")
+        self.assertEqual((res["lines"][1]["text"], res["lines"][1]["x"], res["lines"][1]["y"], res["lines"][1]["width"], res["lines"][1]["height"]), ("평면도", 10, 40, 60, 22))
+        self.assertEqual((res["lines"][2]["text"], res["lines"][2]["x"], res["lines"][2]["y"]), ("Ø150", 100, 10))
+        self.assertIn("dropped 1", res["warning"])
+
+    def test_hybrid_skips_gemini_when_all_items_high_confidence(self) -> None:
+        local = {
+            "engine": "rapidocr (korean)",
+            "warning": None,
+            "lines": [{"text": "주방", "x": 10, "y": 10, "width": 40, "height": 20, "confidence": 96.0}],
+        }
+        with tempfile.TemporaryDirectory() as d:
+            image = os.path.join(d, "plan.png")
+            write_minimal_png(image, 100, 80)
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(ocr_worker, "try_rapidocr", return_value=local):
+                res = ocr_worker.try_hybrid(image, explicit=True)
+        assert res is not None
+        self.assertEqual(res["engine"], "hybrid (rapidocr (korean))")
+        self.assertIsNone(res["warning"])
+        self.assertEqual(len(res["lines"]), 1)
+
+    def test_hybrid_falls_back_cleanly_without_api_key(self) -> None:
+        local = {
+            "engine": "rapidocr (korean)",
+            "warning": None,
+            "lines": [{"text": "복도", "x": 10, "y": 10, "width": 40, "height": 20, "confidence": 55.0}],
+        }
+        with tempfile.TemporaryDirectory() as d:
+            image = os.path.join(d, "plan.png")
+            write_minimal_png(image, 100, 80)
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(ocr_worker, "try_rapidocr", return_value=local):
+                res = ocr_worker.try_hybrid(image, explicit=True)
+        assert res is not None
+        self.assertEqual(res["engine"], "hybrid (rapidocr (korean), local-only)")
+        self.assertIn("PDFCSVEXPORT", res["warning"])
+
+
 if __name__ == "__main__":
     unittest.main()

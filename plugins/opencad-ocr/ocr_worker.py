@@ -12,18 +12,27 @@ Protocol (`OCS_OCR_COMMAND="python3 plugins/opencad-ocr/ocr_worker.py"`):
              ]
            }
 
-Backends tried in order (override with `OCS_OCR_BACKEND`):
-  1. gemini (Google Gemini Vision via `google-genai` Interactions API; activates
-     when `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set and `google-genai` is installed)
-  2. rapidocr (ONNX PaddleOCR; its Korean model is downloaded once, on first use)
-  3. paddleocr (PP-OCR with lang="korean")
-  4. tesseract CLI (`tesseract <png> stdout -l kor+eng --psm 11 tsv`, falling back to `eng`)
-  5. rapidocr-onnxruntime (the older RapidOCR package; its models read no Hangul)
+Backends tried automatically when `OCS_OCR_BACKEND` is unset (local-only,
+never uploads drawings externally):
+  1. rapidocr (ONNX PaddleOCR; its Korean model is downloaded once, on first use)
+  2. paddleocr (PP-OCR with lang="korean")
+  3. tesseract CLI (`tesseract <png> stdout -l kor+eng --psm 11 tsv`, falling back to `eng`)
+  4. rapidocr-onnxruntime (the older RapidOCR package; its models read no Hangul)
 
-Environment variables for Gemini Vision:
+Opt-in cloud / hybrid backends (require explicit `OCS_OCR_BACKEND`):
+  - hybrid (`OCS_OCR_BACKEND=hybrid`): runs local box detection first, keeps
+    exact local pixel boxes, and sends ONLY low-confidence or ambiguous-symbol
+    crops to Gemini Vision (`store=False`).
+  - gemini (`OCS_OCR_BACKEND=gemini`): sends the full page PNG to Gemini Vision
+    via `google-genai` Interactions API (`store=False`).
+
+Environment variables for Gemini Vision / Hybrid:
   GEMINI_API_KEY / GOOGLE_API_KEY  API key (never hardcoded)
   OCS_OCR_GEMINI_MODEL             Model ID (default: `gemini-helium`)
-  OCS_OCR_BACKEND                  Preferred backend (`gemini`, `rapidocr`, `paddleocr`, `tesseract`,
+  OCS_OCR_HYBRID_THRESHOLD         Confidence below which hybrid sends crops to
+                                   Gemini (default: `80`)
+  OCS_OCR_BACKEND                  Explicit backend (`rapidocr`, `paddleocr`,
+                                   `tesseract`, `hybrid`, `gemini`,
                                    `rapidocr-onnxruntime`)
 
 All recognized text is normalized to Unicode NFC so Korean Hangul never splits
@@ -33,6 +42,7 @@ into decomposed Jamo (NFD).
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import re
@@ -44,6 +54,11 @@ import unicodedata
 from typing import Any
 
 DEFAULT_GEMINI_MODEL = "gemini-helium"
+DEFAULT_HYBRID_THRESHOLD = 80.0
+HYBRID_BATCH_SIZE = 12
+LOW_CONFIDENCE_REVIEW_THRESHOLD = 75.0
+_SUSPICIOUS_TEXT_RE = re.compile(r"[\ufffd\u25a0\u25a1\u25af\u1100-\u11ff\u3130-\u318f]")
+_AMBIGUOUS_SYMBOL_CHARS = ("Ø", "∅", "φ", "Φ", "±", "°", "㎡")
 
 GEMINI_OCR_PROMPT = """You are a high-precision OCR engine for 2D architectural, civil, and mechanical CAD drawings in Korean (Hangul) and English.
 
@@ -416,6 +431,211 @@ def try_tesseract(image_path: str, explicit: bool = False) -> dict[str, Any] | N
     }
 
 
+def _hybrid_threshold() -> float:
+    raw = os.environ.get("OCS_OCR_HYBRID_THRESHOLD", "").strip()
+    if not raw:
+        return DEFAULT_HYBRID_THRESHOLD
+    try:
+        return max(0.0, min(100.0, float(raw)))
+    except ValueError:
+        return DEFAULT_HYBRID_THRESHOLD
+
+
+def needs_hybrid_refinement(item: dict[str, Any], threshold: float) -> bool:
+    """Return True if a local OCR item should be double-checked by Gemini Vision."""
+    text = str(item.get("text", ""))
+    try:
+        conf = float(item.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        conf = 0.0
+    if conf < threshold:
+        return True
+    if _SUSPICIOUS_TEXT_RE.search(text):
+        return True
+    if "?" in text and len(text.strip()) <= 4:
+        return True
+    if any(ch in text for ch in _AMBIGUOUS_SYMBOL_CHARS):
+        return True
+    return False
+
+
+HYBRID_CROP_PROMPT = """You are verifying cropped regions from a 2D Korean/English CAD drawing.
+Each crop below is labeled with `Crop id=N` and the local OCR guess.
+
+Rules:
+- Read ONLY the visible text characters inside each crop in exact Unicode NFC Korean (Hangul), English, numbers, and CAD symbols (Ø, ±, m², °, ×, 1/100, FL±0, R, C).
+- If a crop contains ONLY a drawing symbol, line, wall corner, dot, arrow, or noise (NOT real text), return `"text": ""` so it is excluded from MTEXT.
+- Respond with ONLY a valid JSON array — no markdown commentary outside the JSON:
+[
+  {"id": 0, "text": "평면도", "confidence": 95}
+]"""
+
+
+def try_hybrid(image_path: str, explicit: bool = False) -> dict[str, Any] | None:
+    """Local box detection + selective Gemini Vision refinement on low-confidence crops.
+
+    Preserves exact local pixel bounding boxes so nearby wall lines are never
+    erased by slightly wider VLM boxes, and drops crops confirmed to be pure
+    drawing symbols or noise.
+    """
+    local_res: dict[str, Any] | None = None
+    for runner in (try_rapidocr, try_paddleocr, try_tesseract, try_rapidocr_onnxruntime):
+        try:
+            local_res = runner(image_path, explicit=False)
+        except Exception as exc:
+            sys.stderr.write(f"Hybrid local OCR error: {exc}\n")
+            continue
+        if local_res is not None:
+            break
+
+    if local_res is None:
+        if explicit:
+            raise RuntimeError(
+                "Hybrid OCR requires a local backend (`rapidocr`, `paddleocr`, or `tesseract`)."
+            )
+        return None
+
+    local_engine = str(local_res.get("engine", "local"))
+    items_key = "lines" if "lines" in local_res else "words"
+    items: list[dict[str, Any]] = [dict(x) for x in (local_res.get(items_key) or [])]
+    threshold = _hybrid_threshold()
+    candidate_indices = [i for i, item in enumerate(items) if needs_hybrid_refinement(item, threshold)]
+
+    warnings: list[str] = []
+    if local_res.get("warning"):
+        warnings.append(str(local_res["warning"]))
+
+    if not candidate_indices:
+        return {
+            "engine": f"hybrid ({local_engine})",
+            "warning": " ".join(warnings) if warnings else None,
+            items_key: items,
+        }
+
+    def local_only_fallback(reason: str) -> dict[str, Any]:
+        low_conf = sum(
+            1 for item in items if float(item.get("confidence", 0.0)) < LOW_CONFIDENCE_REVIEW_THRESHOLD
+        )
+        warnings.append(reason)
+        if low_conf:
+            warnings.append(
+                f"{low_conf} low-confidence item(s) remain; run PDFCSVEXPORT to review them."
+            )
+        return {
+            "engine": f"hybrid ({local_engine}, local-only)",
+            "warning": " ".join(warnings),
+            items_key: items,
+        }
+
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        return local_only_fallback(
+            "GEMINI_API_KEY is not set; skipped Gemini crop refinement."
+        )
+
+    try:
+        from google import genai  # type: ignore
+    except ImportError:
+        return local_only_fallback(
+            "`google-genai` SDK is not installed; skipped Gemini crop refinement."
+        )
+
+    try:
+        from PIL import Image  # type: ignore
+    except ImportError:
+        return local_only_fallback(
+            "`Pillow` is not installed; skipped Gemini crop refinement."
+        )
+
+    model = os.environ.get("OCS_OCR_GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    client = genai.Client(api_key=api_key)
+
+    refined_count = 0
+    dropped_indices: set[int] = set()
+    with Image.open(image_path) as img:
+        rgb = img.convert("RGB")
+        img_w, img_h = rgb.size
+        for batch_start in range(0, len(candidate_indices), HYBRID_BATCH_SIZE):
+            batch = candidate_indices[batch_start : batch_start + HYBRID_BATCH_SIZE]
+            payload: list[dict[str, Any]] = [{"type": "text", "text": HYBRID_CROP_PROMPT}]
+            for idx in batch:
+                item = items[idx]
+                x = int(item.get("x", 0))
+                y = int(item.get("y", 0))
+                w = max(1, int(item.get("width", 1)))
+                h = max(1, int(item.get("height", 1)))
+                pad = max(4, int(round(max(w, h) * 0.2)))
+                x0 = max(0, x - pad)
+                y0 = max(0, y - pad)
+                x1 = min(img_w, x + w + pad)
+                y1 = min(img_h, y + h + pad)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                buf = io.BytesIO()
+                rgb.crop((x0, y0, x1, y1)).save(buf, format="PNG")
+                crop_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+                payload.append(
+                    {
+                        "type": "text",
+                        "text": f"Crop id={idx} (local OCR guess: {item.get('text', '')!r}):",
+                    }
+                )
+                payload.append({"type": "image", "mime_type": "image/png", "data": crop_b64})
+
+            if len(payload) == 1:
+                continue
+            interaction = client.interactions.create(
+                model=model,
+                # Opt out of server-side storage to protect user CAD drawings.
+                store=False,
+                input=payload,
+            )
+            updates = _extract_json_array(interaction.output_text or "[]")
+            valid_ids = set(batch)
+            for upd in updates:
+                if not isinstance(upd, dict) or "id" not in upd:
+                    continue
+                try:
+                    idx = int(upd["id"])
+                except (TypeError, ValueError):
+                    continue
+                if idx not in valid_ids:
+                    continue
+                new_text = nfc(str(upd.get("text", "")))
+                if not new_text:
+                    dropped_indices.add(idx)
+                    continue
+                try:
+                    new_conf = max(0.0, min(100.0, float(upd.get("confidence", 90.0))))
+                except (TypeError, ValueError):
+                    new_conf = 90.0
+                # Preserve exact local x/y/width/height coordinates.
+                items[idx]["text"] = new_text
+                items[idx]["confidence"] = new_conf
+                refined_count += 1
+
+    final_items = [item for i, item in enumerate(items) if i not in dropped_indices]
+    notes: list[str] = []
+    if refined_count or dropped_indices:
+        notes.append(
+            f"Hybrid OCR refined {refined_count} crop(s) and dropped {len(dropped_indices)} non-text symbol(s)."
+        )
+    low_conf = sum(
+        1 for item in final_items if float(item.get("confidence", 0.0)) < LOW_CONFIDENCE_REVIEW_THRESHOLD
+    )
+    if low_conf:
+        notes.append(
+            f"{low_conf} low-confidence text item(s) remain; run PDFCSVEXPORT to review them."
+        )
+    warnings.extend(notes)
+
+    return {
+        "engine": f"hybrid ({local_engine} + gemini:{model})",
+        "warning": " ".join(warnings) if warnings else None,
+        items_key: final_items,
+    }
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         sys.stderr.write("Usage: ocr_worker.py <image.png>\n")
@@ -426,19 +646,28 @@ def main(argv: list[str]) -> int:
         return 2
 
     preferred = os.environ.get("OCS_OCR_BACKEND", "").strip().lower()
-    runners = [
-        ("gemini", try_gemini),
+    # Auto mode is strictly local-only so CAD drawings are never sent to cloud
+    # APIs unless the user explicitly sets OCS_OCR_BACKEND=gemini or hybrid.
+    local_runners = [
         ("rapidocr", try_rapidocr),
         ("paddleocr", try_paddleocr),
         ("tesseract", try_tesseract),
         ("rapidocr-onnxruntime", try_rapidocr_onnxruntime),
     ]
+    all_runners = [
+        ("rapidocr", try_rapidocr),
+        ("paddleocr", try_paddleocr),
+        ("tesseract", try_tesseract),
+        ("hybrid", try_hybrid),
+        ("gemini", try_gemini),
+        ("rapidocr-onnxruntime", try_rapidocr_onnxruntime),
+    ]
     if preferred:
-        matching = [pair for pair in runners if pair[0] == preferred]
+        matching = [pair for pair in all_runners if pair[0] == preferred]
         if not matching:
             sys.stderr.write(
                 f"Unknown OCS_OCR_BACKEND '{preferred}'. "
-                f"Use one of: {', '.join(name for name, _ in runners)}.\n"
+                f"Use one of: {', '.join(name for name, _ in all_runners)}.\n"
             )
             return 2
         try:
@@ -450,7 +679,7 @@ def main(argv: list[str]) -> int:
         sys.stdout.write("\n")
         return 0
 
-    for name, runner in runners:
+    for name, runner in local_runners:
         try:
             res = runner(image_path, explicit=False)
         except Exception as exc:
@@ -462,8 +691,9 @@ def main(argv: list[str]) -> int:
             return 0
 
     sys.stderr.write(
-        "No OCR backend available. Set `GEMINI_API_KEY` + install `google-genai`, "
-        "or install `rapidocr` + `onnxruntime`, `paddleocr`, or system `tesseract` + `tesseract-ocr-kor`.\n"
+        "No local OCR backend available. Install `rapidocr` + `onnxruntime`, `paddleocr`, "
+        "or system `tesseract` + `tesseract-ocr-kor` (or explicitly set `OCS_OCR_BACKEND=gemini` "
+        "or `hybrid` with `GEMINI_API_KEY` + `google-genai`).\n"
     )
     return 1
 

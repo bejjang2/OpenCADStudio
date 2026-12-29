@@ -69,6 +69,32 @@ enum JsonOcrPayload {
     },
 }
 
+/// OCR confidence threshold below which items are flagged for `PDFCSVEXPORT` review.
+pub const LOW_CONFIDENCE_THRESHOLD: f32 = 75.0;
+
+/// Conservative filter that drops OCR hits likely caused by drawing symbols,
+/// ticks, borders, or stray lines rather than real CAD text.
+pub fn is_plausible_ocr_text(text: &str, width: usize, height: usize) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || width < 3 || height < 3 {
+        return false;
+    }
+    // Require at least one letter, digit, or Hangul character so lone dashes,
+    // pipes, box-drawing segments, dots, arrows, and shapes are never turned
+    // into MTEXT or masked out before solid-mark detection.
+    if !trimmed.chars().any(|ch| ch.is_alphanumeric() || is_hangul(ch)) {
+        return false;
+    }
+    let char_count = trimmed.chars().count();
+    if height > width.saturating_mul(20) {
+        return false;
+    }
+    if char_count <= 3 && width > height.saturating_mul(40) {
+        return false;
+    }
+    true
+}
+
 /// Parse JSON output from an out-of-process OCR worker (`plugins/opencad-ocr`
 /// or `OCS_OCR_COMMAND`). Normalizes all Korean text to Unicode NFC.
 pub fn parse_ocr_json(raw: &str) -> Result<OcrPageResult, String> {
@@ -103,7 +129,12 @@ pub fn parse_ocr_json(raw: &str) -> Result<OcrPageResult, String> {
         .into_iter()
         .filter_map(|mut w| {
             let text = compose_hangul_nfc(w.text.trim());
-            if text.is_empty() || w.width == 0 || w.height == 0 || w.confidence < 15.0 {
+            if text.is_empty()
+                || w.width == 0
+                || w.height == 0
+                || w.confidence < 15.0
+                || !is_plausible_ocr_text(&text, w.width, w.height)
+            {
                 return None;
             }
             w.text = text;
@@ -166,7 +197,11 @@ pub fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrWord> {
             continue;
         };
         let confidence = cols[10].trim().parse::<f32>().unwrap_or(0.0);
-        if width == 0 || height == 0 || confidence < 25.0 {
+        if width == 0
+            || height == 0
+            || confidence < 25.0
+            || !is_plausible_ocr_text(&text, width, height)
+        {
             continue;
         }
         words.push(OcrWord {
@@ -737,5 +772,25 @@ print(json.dumps({
         assert_eq!(res.engine, "mock-kor-ocr");
         assert_eq!(res.lines.len(), 1);
         assert_eq!(res.lines[0].text, "거실");
+    }
+
+    #[test]
+    fn filters_symbol_and_line_noise_while_keeping_cad_text() {
+        let json = r#"{
+            "engine": "rapidocr (korean)",
+            "lines": [
+                {"text": "거실", "x": 10, "y": 10, "width": 30, "height": 14, "confidence": 95.0},
+                {"text": "Ø150", "x": 50, "y": 10, "width": 36, "height": 14, "confidence": 91.0},
+                {"text": "A", "x": 90, "y": 10, "width": 10, "height": 12, "confidence": 90.0},
+                {"text": "───", "x": 10, "y": 40, "width": 40, "height": 4, "confidence": 92.0},
+                {"text": "|", "x": 60, "y": 40, "width": 4, "height": 20, "confidence": 90.0},
+                {"text": "●", "x": 80, "y": 40, "width": 12, "height": 12, "confidence": 89.0},
+                {"text": "1", "x": 100, "y": 40, "width": 2, "height": 10, "confidence": 90.0},
+                {"text": "A", "x": 120, "y": 40, "width": 200, "height": 4, "confidence": 90.0}
+            ]
+        }"#;
+        let res = parse_ocr_json(json).expect("valid json");
+        let kept: Vec<&str> = res.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(kept, vec!["거실", "Ø150", "A"]);
     }
 }

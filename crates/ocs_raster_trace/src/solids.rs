@@ -4,7 +4,7 @@
 //! means something: a joined wire, a button, a relay position. The marks are
 //! taken out of the image before it is thinned and kept as filled outlines.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::outline;
 use crate::preprocess::{self, BinaryImage};
@@ -56,7 +56,7 @@ impl Pixels {
 pub fn take_solids(img: &mut BinaryImage, dist: &[f32], min_speck_pixels: usize) -> Vec<Mark> {
     let mut thickest_first: Vec<usize> =
         (0..dist.len()).filter(|&i| dist[i] >= LEAST_HALF).collect();
-    thickest_first.sort_unstable_by(|&a, &b| dist[b].total_cmp(&dist[a]));
+    thickest_first.sort_unstable_by(|&a, &b| dist[b].total_cmp(&dist[a]).then_with(|| a.cmp(&b)));
     let mut seen = vec![false; dist.len()];
     let mut found = Pixels {
         added_in: vec![0; dist.len()],
@@ -112,7 +112,7 @@ pub fn take_solids(img: &mut BinaryImage, dist: &[f32], min_speck_pixels: usize)
 
 /// Tell the chains that end at a mark where its middle is.
 pub fn meet(chains: &mut [RawChain], marks: &[Mark], width: usize) {
-    let met: HashMap<usize, [f64; 2]> = marks
+    let met: BTreeMap<usize, [f64; 2]> = marks
         .iter()
         .flat_map(|mark| mark.contacts.iter().map(|&i| (i, mark.middle)))
         .collect();

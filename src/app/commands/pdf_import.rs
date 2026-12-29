@@ -54,7 +54,7 @@ fn read_and_convert(job: &PdfImportJob, naming: &pdf_import::LayerNaming) -> Pdf
     if let Some(import) = result.as_mut() {
         if import.unmapped_glyphs > 0 {
             push_notice(format!(
-                "PDFIMPORT: {} glyph(s) lacked a Unicode mapping (ToUnicode CMap) in the PDF and could not be restored as text.",
+                "PDFIMPORT: {} glyph(s) lacked a Unicode mapping (ToUnicode CMap) in the PDF and could not be restored as text. Run PDFCSVEXPORT to inspect or add missing text rows manually.",
                 import.unmapped_glyphs
             ));
         }

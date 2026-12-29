@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import types
@@ -113,6 +116,90 @@ class TestGeminiOcrWorker(unittest.TestCase):
                 self.assertIsNone(ocr_worker.try_gemini(p, explicit=False))
                 with self.assertRaises(RuntimeError):
                     ocr_worker.try_gemini(p, explicit=True)
+
+
+def without(*names: str):
+    """Make importing these modules fail, as if they were not installed."""
+    return mock.patch.dict(sys.modules, dict.fromkeys(names))
+
+
+class TestRapidOcr(unittest.TestCase):
+    BOX = [[10, 20], [60, 22], [60, 41], [10, 39]]
+
+    def fake_rapidocr(self, params: dict[str, object], boxes, txts, scores) -> types.ModuleType:
+        class RapidOCR:
+            def __init__(self, params: dict[str, object]) -> None:
+                given.update(params)
+
+            def __call__(self, image_path: str) -> types.SimpleNamespace:
+                return types.SimpleNamespace(boxes=boxes, txts=txts, scores=scores)
+
+        given = params
+        module = types.ModuleType("rapidocr")
+        module.RapidOCR = RapidOCR  # type: ignore[attr-defined]
+        module.LangRec = types.SimpleNamespace(KOREAN="korean")  # type: ignore[attr-defined]
+        module.OCRVersion = types.SimpleNamespace(PPOCRV5="PP-OCRv5")  # type: ignore[attr-defined]
+        module.ModelType = types.SimpleNamespace(MOBILE="mobile")  # type: ignore[attr-defined]
+        return module
+
+    def test_rapidocr_reads_with_the_korean_model(self) -> None:
+        params: dict[str, object] = {}
+        fake = self.fake_rapidocr(params, [self.BOX], ["연동도표"], [0.98])
+        with mock.patch.dict(sys.modules, {"rapidocr": fake}):
+            res = ocr_worker.try_rapidocr("plan.png", explicit=True)
+        assert res is not None
+        self.assertIsNone(res["warning"])
+        self.assertEqual(
+            res["lines"],
+            [{"text": "연동도표", "x": 10, "y": 20, "width": 50, "height": 21, "confidence": 98.0}],
+        )
+        self.assertEqual(params["Rec.lang_type"], "korean")
+        # Small Hangul was taken for upside-down text, and lost when the page was shrunk.
+        self.assertIs(params["Global.use_cls"], False)
+        self.assertGreaterEqual(params["Global.max_side_len"], 4961)
+
+    def test_rapidocr_that_finds_nothing_gives_no_lines(self) -> None:
+        with mock.patch.dict(sys.modules, {"rapidocr": self.fake_rapidocr({}, None, None, None)}):
+            res = ocr_worker.try_rapidocr("plan.png", explicit=True)
+        assert res is not None
+        self.assertEqual(res["lines"], [])
+
+    def test_the_older_package_is_the_last_choice_and_says_it_reads_no_hangul(self) -> None:
+        old = types.ModuleType("rapidocr_onnxruntime")
+        old.RapidOCR = lambda: lambda path: ([(self.BOX, "W.D=550mm", 0.9)], None)  # type: ignore[attr-defined]
+        tesseract = {"engine": "tesseract (kor+eng)", "warning": None, "words": []}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True), \
+                without("rapidocr", "paddleocr"), mock.patch.dict(sys.modules, {"rapidocr_onnxruntime": old}):
+            image = os.path.join(d, "plan.png")
+            write_minimal_png(image, 20, 10)
+            with self.assertRaisesRegex(RuntimeError, "pip install rapidocr onnxruntime"):
+                ocr_worker.try_rapidocr(image, explicit=True)
+            results = []
+            for found in (tesseract, None):
+                out = io.StringIO()
+                with mock.patch.object(ocr_worker, "try_tesseract", return_value=found), contextlib.redirect_stdout(out):
+                    self.assertEqual(ocr_worker.main(["ocr_worker.py", image]), 0)
+                results.append(json.loads(out.getvalue()))
+        self.assertEqual(results[0], tesseract)
+        self.assertEqual(results[1]["lines"][0]["text"], "W.D=550mm")
+        self.assertIn("Hangul", results[1]["warning"])
+
+
+class TestStandardOutput(unittest.TestCase):
+    def test_hangul_is_written_as_utf8_on_korean_windows(self) -> None:
+        # Python on Korean Windows writes to a pipe in CP949, which OpenCADStudio
+        # cannot read, and which has no letter for "é".
+        fake = "class RapidOCR:\n    def __call__(self, path):\n        return [([[1, 1], [9, 1], [9, 5], [1, 5]], '연동도표 é', 0.9)], None\n"
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "rapidocr_onnxruntime.py"), "w", encoding="utf-8") as f:
+                f.write(fake)
+            image = os.path.join(d, "plan.png")
+            write_minimal_png(image, 20, 10)
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "GEMINI_API_KEY", "GOOGLE_API_KEY")}
+            env |= {"PYTHONIOENCODING": "cp949", "PYTHONPATH": d, "OCS_OCR_BACKEND": "rapidocr-onnxruntime"}
+            done = subprocess.run([sys.executable, ocr_worker.__file__, image], env=env, capture_output=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout.decode("utf-8"))["lines"][0]["text"], "연동도표 é")
 
 
 if __name__ == "__main__":

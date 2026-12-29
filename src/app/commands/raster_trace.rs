@@ -32,7 +32,9 @@ pub(crate) fn trace_image_import(
     split_width_layers: bool,
     ocr: Option<&OcrPageResult>,
 ) -> Result<RasterTraceOutput, String> {
-    use document::entities::{Arc, Circle, Line, LwPolyline, LwVertex};
+    use document::entities::{
+        Arc, BoundaryEdge, BoundaryPath, Circle, Hatch, Line, LwPolyline, LwVertex, PolylineEdge,
+    };
     use document::types::{Color, LineWeight, Vector2, Vector3};
     use ocs_raster_trace::{
         classify_stroke_widths, trace_rgba, StrokeClass, TraceOptions, TracedPrimitive,
@@ -207,6 +209,20 @@ pub(crate) fn trace_image_import(
                     pl.common.line_weight = lineweight_for(width_px);
                     document::EntityType::LwPolyline(pl)
                 }
+            }
+            TracedPrimitive::Solid { points } => {
+                let mut edge = PolylineEdge::new(Vec::new(), true);
+                for p in points {
+                    let w = to_world(p[0], p[1]);
+                    edge.add_vertex(Vector2::new(w.x, w.y), 0.0);
+                }
+                let mut boundary = BoundaryPath::external();
+                boundary.flags.set_polyline(true);
+                boundary.edges.push(BoundaryEdge::Polyline(edge));
+                let mut hatch = Hatch::solid();
+                hatch.elevation = image.insertion.z;
+                hatch.add_path(boundary);
+                document::EntityType::Hatch(Box::new(hatch))
             }
         };
 
@@ -657,6 +673,55 @@ mod tests {
         let doc = &app.tabs[i].scene.session.document;
         assert!(doc.get_entity(img_h).is_some());
         assert_eq!(doc.model_space_entities().count(), 1);
+    }
+
+    #[test]
+    fn a_filled_dot_becomes_a_solid_hatch() {
+        let (w, h) = (120usize, 80usize);
+        let mut rgba = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                if (x as f64 - 40.0).hypot(y as f64 - 20.0) <= 10.0 {
+                    rgba[(y * w + x) * 4..][..3].fill(0);
+                }
+            }
+        }
+        let image = ImageImport {
+            rgba,
+            width: w as u32,
+            height: h as u32,
+            insertion: Vector3::new(100.0, 200.0, 0.0),
+            u: Vector3::new(0.5, 0.0, 0.0),
+            v: Vector3::new(0.0, 0.5, 0.0),
+            layer: "PDF_Images".to_string(),
+        };
+        let centerline = ocs_raster_trace::TraceMode::Centerline;
+        let out =
+            trace_image_import(&image, centerline, true, 1.0, true, None).expect("trace succeeds");
+
+        let [EntityType::Hatch(hatch)] = out.entities.as_slice() else {
+            panic!("expected 1 hatch, got {:?}", out.entities);
+        };
+        assert!(hatch.is_solid);
+        assert_eq!(hatch.common.layer, "PDF_Geometry");
+        let [document::entities::BoundaryEdge::Polyline(edge)] = hatch.paths[0].edges.as_slice()
+        else {
+            panic!("expected 1 outline, got {:?}", hatch.paths);
+        };
+        let bounds = |of: fn(&Vector3) -> f64| {
+            let all = || edge.vertices.iter().map(of);
+            (
+                all().fold(f64::INFINITY, f64::min),
+                all().fold(f64::NEG_INFINITY, f64::max),
+            )
+        };
+        // A pixel is half a unit, and the image is 80 pixels high.
+        for ((low, high), middle) in [(bounds(|v| v.x), 120.25), (bounds(|v| v.y), 229.75)] {
+            assert!(
+                (low - (middle - 5.0)).abs() < 0.6 && (high - (middle + 5.0)).abs() < 0.6,
+                "{low}..{high}"
+            );
+        }
     }
 
     #[test]

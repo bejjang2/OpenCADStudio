@@ -11,7 +11,7 @@ related: PDFIMPORT, PDFIMPORTFILTER, PDFIMPORTMODE, PDFIMPORTLAYERS
 |---|---|
 | 0 | Attach raster images as PNG files (`IMAGE` entities). |
 | 1 | Embed flat-color images directly as colored `SOLID` entities (max 32,768 per image). |
-| 2 | Trace scanned 2D CAD line drawings into centerline vectors (`LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE`). |
+| 2 | Trace scanned 2D CAD line drawings into centerline vectors (`LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE`), with filled dots and arrowheads as solid `HATCH`. |
 | 3 | Trace logos and filled shapes into closed outline polylines. |
 
 ## Notes

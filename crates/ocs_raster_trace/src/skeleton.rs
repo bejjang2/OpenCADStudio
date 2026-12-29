@@ -9,6 +9,8 @@ pub struct RawChain {
     pub points: Vec<[f64; 2]>,
     pub closed: bool,
     pub width_px: f64,
+    /// The middle of the filled mark that the chain met at its start and at its end.
+    pub meets: [Option<[f64; 2]>; 2],
 }
 
 /// 2-pass Chamfer (3-4) distance transform approximating Euclidean distance
@@ -145,7 +147,7 @@ pub fn zhang_suen_thin(img: &BinaryImage) -> BinaryImage {
     BinaryImage { width: w, height: h, fg: cur }
 }
 
-const NEIGHBORS: [(isize, isize); 8] = [
+pub(crate) const NEIGHBORS: [(isize, isize); 8] = [
     (-1, -1),
     (0, -1),
     (1, -1),
@@ -280,7 +282,12 @@ pub fn trace_skeleton(skel_in: &BinaryImage, dist: &[f32]) -> Vec<RawChain> {
             .into_iter()
             .map(|(x, y)| [x as f64 + 0.5, y as f64 + 0.5])
             .collect();
-        RawChain { points, closed, width_px }
+        RawChain {
+            points,
+            closed,
+            width_px,
+            meets: [None; 2],
+        }
     };
 
     // Pass 1: start from endpoints (deg == 1) and junctions (deg >= 3).

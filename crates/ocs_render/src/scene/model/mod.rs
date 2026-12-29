@@ -7,6 +7,7 @@ pub mod mesh_model;
 pub use crate::display::{hatch_model, hatch_patterns, instance_model, point_residuals, wire_model};
 pub use crate::entities::object;
 pub mod ole_pres;
+mod pdf_image;
 pub mod pdf_layers;
 pub use crate::media::pdf_password;
 pub mod pdf_raster;

@@ -9,6 +9,7 @@ pub mod fit;
 pub mod outline;
 pub mod preprocess;
 pub mod skeleton;
+pub mod solids;
 
 pub use classify::{classify_stroke_widths, StrokeClass};
 
@@ -51,7 +52,8 @@ pub struct TraceOptions {
     pub gap_bridge_px: f64,
     /// Discard primitives shorter than this length in pixels.
     pub min_length_px: f64,
-    /// Refuse images larger than this pixel count to protect memory/WASM.
+    /// Trace at most this many pixels, to protect memory/WASM: a larger image
+    /// is traced at a fraction of its size.
     pub max_pixels: usize,
     /// Cap output primitive count to protect drawing responsiveness.
     pub max_primitives: usize,
@@ -102,9 +104,44 @@ pub enum TracedPrimitive {
         closed: bool,
         width_px: f64,
     },
+    /// A filled mark (dot, arrowhead): its outline, filled inside.
+    Solid { points: Vec<[f64; 2]> },
 }
 
 impl TracedPrimitive {
+    fn enlarge(&mut self, by: f64) {
+        let grow = |p: &mut [f64; 2]| *p = [p[0] * by, p[1] * by];
+        match self {
+            TracedPrimitive::Line { a, b, width_px } => {
+                grow(a);
+                grow(b);
+                *width_px *= by;
+            }
+            TracedPrimitive::Arc {
+                center,
+                radius,
+                width_px,
+                ..
+            }
+            | TracedPrimitive::Circle {
+                center,
+                radius,
+                width_px,
+            } => {
+                grow(center);
+                *radius *= by;
+                *width_px *= by;
+            }
+            TracedPrimitive::Polyline {
+                points, width_px, ..
+            } => {
+                points.iter_mut().for_each(grow);
+                *width_px *= by;
+            }
+            TracedPrimitive::Solid { points } => points.iter_mut().for_each(grow),
+        }
+    }
+
     /// Estimated stroke thickness in source image pixels.
     pub fn width_px(&self) -> f64 {
         match *self {
@@ -112,6 +149,7 @@ impl TracedPrimitive {
             | TracedPrimitive::Arc { width_px, .. }
             | TracedPrimitive::Circle { width_px, .. }
             | TracedPrimitive::Polyline { width_px, .. } => width_px,
+            TracedPrimitive::Solid { .. } => 0.0,
         }
     }
 
@@ -131,6 +169,7 @@ impl TracedPrimitive {
                 let sweep = (end_angle - start_angle).rem_euclid(TAU);
                 radius.abs() * sweep
             }
+            TracedPrimitive::Solid { .. } => 0.0,
             TracedPrimitive::Polyline { points, closed, .. } => {
                 if points.len() < 2 {
                     return 0.0;
@@ -192,11 +231,11 @@ pub fn trace_rgba(
     let pixels = width
         .checked_mul(height)
         .ok_or(TraceError::ImageTooLarge)?;
-    if pixels > opts.max_pixels {
-        return Err(TraceError::ImageTooLarge);
-    }
     if pixels.checked_mul(4) != Some(rgba.len()) {
         return Err(TraceError::InvalidDimensions);
+    }
+    if pixels > opts.max_pixels {
+        return trace_reduced(rgba, width, height, opts);
     }
 
     let mut gray = preprocess::rgba_to_grayscale(rgba, width, height);
@@ -218,11 +257,16 @@ pub fn trace_rgba(
         0.0
     };
 
+    let mut solids = Vec::new();
     let mut raw_chains = match opts.mode {
         TraceMode::Centerline => {
             let dist = skeleton::distance_transform(&binary);
+            let marks = solids::take_solids(&mut binary, &dist, opts.min_speck_pixels);
             let skel = skeleton::zhang_suen_thin(&binary);
-            skeleton::trace_skeleton(&skel, &dist)
+            let mut chains = skeleton::trace_skeleton(&skel, &dist);
+            solids::meet(&mut chains, &marks, width);
+            solids.extend(marks.into_iter().map(|mark| mark.outline));
+            chains
         }
         TraceMode::Outline => outline::extract_outlines(&binary),
     };
@@ -233,20 +277,86 @@ pub fn trace_rgba(
     if skew_angle_rad != 0.0 {
         let cx = width as f64 / 2.0;
         let cy = height as f64 / 2.0;
-        for chain in &mut raw_chains {
-            for p in &mut chain.points {
+        for chain in raw_chains.iter_mut().chain(&mut solids) {
+            for p in chain
+                .points
+                .iter_mut()
+                .chain(chain.meets.iter_mut().flatten())
+            {
                 *p = preprocess::rotate_point(*p, cx, cy, skew_angle_rad);
             }
         }
     }
 
-    let (primitives, truncated) = fit::fit_chains(&raw_chains, opts);
+    let (mut primitives, mut truncated) = fit::fit_chains(&raw_chains, opts);
+    let room = opts.max_primitives.saturating_sub(primitives.len());
+    truncated |= solids.len() > room;
+    primitives.extend(solids.into_iter().take(room).map(|solid| {
+        let mut points = fit::rdp_simplify(&solid.points, SOLID_TOLERANCE_PX);
+        // The outline ends where it began.
+        points.pop();
+        TracedPrimitive::Solid { points }
+    }));
 
     Ok(TraceResult {
         primitives,
         skew_angle_rad,
         truncated,
     })
+}
+
+/// How far the outline of a filled mark may be from its pixels.
+const SOLID_TOLERANCE_PX: f64 = 0.6;
+
+/// A scan with more pixels than are traced at once (A3 at 400 dpi and up) is
+/// traced at a whole fraction of its size and put back at its own size.
+fn trace_reduced(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    opts: &TraceOptions,
+) -> Result<TraceResult, TraceError> {
+    let step = (2..=width.min(height))
+        .find(|k| width.div_ceil(*k) * height.div_ceil(*k) <= opts.max_pixels)
+        .ok_or(TraceError::ImageTooLarge)?;
+    let (small_w, small_h) = (width.div_ceil(step), height.div_ceil(step));
+    let mut small = Vec::with_capacity(small_w * small_h * 4);
+    for top in (0..height).step_by(step) {
+        for left in (0..width).step_by(step) {
+            let mut sum = [0_usize; 3];
+            let mut count = 0;
+            for y in top..(top + step).min(height) {
+                for x in left..(left + step).min(width) {
+                    let p = &rgba[(y * width + x) * 4..][..4];
+                    let alpha = usize::from(p[3]);
+                    for (total, value) in sum.iter_mut().zip(p) {
+                        *total += (usize::from(*value) * alpha + 255 * (255 - alpha)) / 255;
+                    }
+                    count += 1;
+                }
+            }
+            small.extend(sum.map(|total| (total / count) as u8));
+            small.push(255);
+        }
+    }
+    let small_opts = TraceOptions {
+        mask_rects: opts
+            .mask_rects
+            .iter()
+            .map(|r| MaskRect {
+                x: r.x / step,
+                y: r.y / step,
+                width: r.x.saturating_add(r.width).div_ceil(step) - r.x / step,
+                height: r.y.saturating_add(r.height).div_ceil(step) - r.y / step,
+            })
+            .collect(),
+        ..opts.clone()
+    };
+    let mut result = trace_rgba(&small, small_w, small_h, &small_opts)?;
+    for primitive in &mut result.primitives {
+        primitive.enlarge(step as f64);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -396,12 +506,233 @@ mod tests {
         };
         assert_eq!(trace_rgba(&[], 0, 10, &opts).unwrap_err(), TraceError::InvalidDimensions);
         assert_eq!(
-            trace_rgba(&vec![0; 10 * 11 * 4], 10, 11, &opts).unwrap_err(),
-            TraceError::ImageTooLarge
-        );
-        assert_eq!(
             trace_rgba(&[0; 12], 2, 2, &opts).unwrap_err(),
             TraceError::InvalidDimensions
+        );
+    }
+
+    #[test]
+    fn a_large_image_is_reduced_and_comes_back_at_its_own_size() {
+        let (w, h) = (640, 480);
+        let mut buf = white_canvas(w, h);
+        draw_thick_rect(&mut buf, w, h, 120, 100, 520, 380, 9);
+        // What lies in a box to leave out stays out.
+        draw_thick_rect(&mut buf, w, h, 20, 20, 60, 60, 5);
+        let opts = TraceOptions {
+            deskew: false,
+            max_pixels: w * h / 5,
+            mask_rects: vec![MaskRect {
+                x: 10,
+                y: 10,
+                width: 61,
+                height: 61,
+            }],
+            ..Default::default()
+        };
+        let res = trace_rgba(&buf, w, h, &opts).expect("a large image is traced");
+        let [TracedPrimitive::Polyline {
+            points,
+            closed: true,
+            width_px,
+        }] = res.primitives.as_slice()
+        else {
+            panic!("expected 1 closed rectangle, got {:?}", res.primitives);
+        };
+        assert!((width_px - 9.0).abs() <= 4.0, "unexpected width {width_px}");
+        for (axis, low, high) in [(0, 120.5, 520.5), (1, 100.5, 380.5)] {
+            let min = points.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
+            let max = points
+                .iter()
+                .map(|p| p[axis])
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                (min - low).abs() <= 3.0 && (max - high).abs() <= 3.0,
+                "axis {axis}: {min}..{max}"
+            );
+        }
+    }
+
+    /// The bounds of a filled mark: left, top, right, bottom.
+    fn bounds(points: &[[f64; 2]]) -> [f64; 4] {
+        points.iter().fold(
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |b, p| {
+                [
+                    b[0].min(p[0]),
+                    b[1].min(p[1]),
+                    b[2].max(p[0]),
+                    b[3].max(p[1]),
+                ]
+            },
+        )
+    }
+
+    fn solids(res: &TraceResult) -> Vec<[f64; 4]> {
+        res.primitives
+            .iter()
+            .filter_map(|p| match p {
+                TracedPrimitive::Solid { points } => Some(bounds(points)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_filled_dot_on_a_line_stays_a_filled_dot() {
+        // A black dot in a signal drawing means something. Thinning shrinks it to a point.
+        let (w, h) = (300, 120);
+        let mut buf = white_canvas(w, h);
+        draw_thick_rect(&mut buf, w, h, 20, 60, 280, 60, 3);
+        draw_circle(&mut buf, w, h, 150.0, 60.0, 0.0, 12.0);
+        let res = trace_rgba(&buf, w, h, &TraceOptions::default()).expect("trace succeeds");
+        let found = solids(&res);
+        assert_eq!(found.len(), 1, "expected 1 dot, got {:?}", res.primitives);
+        for (side, want) in found[0].iter().zip([138.0, 48.0, 163.0, 73.0]) {
+            assert!((side - want).abs() <= 3.0, "dot at {:?}", found[0]);
+        }
+        let [TracedPrimitive::Line { a, b, width_px }] =
+            &res.primitives[..res.primitives.len() - 1]
+        else {
+            panic!("the line goes on through the dot, got {:?}", res.primitives);
+        };
+        assert!(
+            (a[0].min(b[0]) - 20.0).abs() < 4.0 && (a[0].max(b[0]) - 280.0).abs() < 4.0,
+            "{a:?} {b:?}"
+        );
+        assert!(
+            *width_px < 5.0,
+            "the dot does not make its line thick: {width_px}"
+        );
+    }
+
+    #[test]
+    fn a_filled_arrowhead_keeps_its_tip_and_its_line_stays_straight() {
+        // The line runs 4 pixels beside the middle of the arrowhead, as in real drawings.
+        let (w, h) = (400, 260);
+        let mut buf = white_canvas(w, h);
+        draw_thick_rect(&mut buf, w, h, 30, 44, 370, 44, 3);
+        draw_thick_rect(&mut buf, w, h, 30, 120, 370, 220, 11);
+        for x in 0..60_isize {
+            for dy in -(x / 3)..=(x / 3) {
+                set_px(&mut buf, w, h, 200 + x, 40 + dy, 0);
+            }
+        }
+        let res = trace_rgba(&buf, w, h, &TraceOptions::default()).expect("trace succeeds");
+        let found = solids(&res);
+        assert_eq!(
+            found.len(),
+            1,
+            "only the arrowhead is a filled mark: {found:?}"
+        );
+        for (side, want) in found[0].iter().zip([200.0, 21.0, 260.0, 60.0]) {
+            assert!((side - want).abs() <= 6.0, "arrowhead at {:?}", found[0]);
+        }
+        let lines: Vec<_> = res
+            .primitives
+            .iter()
+            .filter(|p| !matches!(p, TracedPrimitive::Solid { .. }))
+            .collect();
+        let [TracedPrimitive::Polyline { closed: true, .. }, TracedPrimitive::Line { a, b, .. }] =
+            lines.as_slice()
+        else {
+            panic!("one rectangle and one line stay, got {lines:?}");
+        };
+        assert!(
+            (a[0] - b[0]).abs() > 330.0 && (a[1] - 44.5).abs() < 1.0 && (b[1] - 44.5).abs() < 1.0,
+            "{a:?} {b:?}"
+        );
+    }
+
+    #[test]
+    fn lines_that_cross_make_no_mark_but_a_dot_on_a_crossing_does() {
+        let (w, h) = (360, 120);
+        let mut buf = white_canvas(w, h);
+        for y in -50..=50_isize {
+            for x in -50..=50_isize {
+                let cross = x.abs() <= 1 || y.abs() <= 1;
+                let lamp = cross || (x - y).abs() <= 1 || (x + y).abs() <= 1;
+                let dot = cross || x * x + y * y <= 49;
+                for (middle, on) in [(60, lamp), (180, cross), (300, dot)] {
+                    if on {
+                        set_px(&mut buf, w, h, middle + x, 60 + y, 0);
+                    }
+                }
+            }
+        }
+        let found =
+            solids(&trace_rgba(&buf, w, h, &TraceOptions::default()).expect("trace succeeds"));
+        assert_eq!(found.len(), 1, "only the dot is a filled mark: {found:?}");
+        assert!(
+            found[0][0] > 280.0,
+            "only the dot is a filled mark: {found:?}"
+        );
+    }
+
+    #[test]
+    fn a_straight_line_with_a_bent_end_is_no_arc() {
+        // Where lines meet, thinning pulls the end of a line aside by a few pixels.
+        let points = (0..94)
+            .map(|x: i32| [f64::from(x), f64::from((x - 87).max(0) / 2)])
+            .collect();
+        let chain = skeleton::RawChain {
+            points,
+            closed: false,
+            width_px: 3.0,
+            meets: [None; 2],
+        };
+        let (found, _) = fit::fit_chains(&[chain], &TraceOptions::default());
+        assert!(
+            matches!(found.as_slice(), [TracedPrimitive::Polyline { .. }]),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn the_dashes_of_a_thick_dashed_line_stay_lines() {
+        let (w, h) = (400, 160);
+        let mut buf = white_canvas(w, h);
+        for (y, thick, dash) in [(30, 7, 20), (70, 9, 28), (120, 12, 40)] {
+            for left in (20..360).step_by(dash * 8 / 5) {
+                for x in left..left + dash {
+                    for y in y..y + thick {
+                        set_px(&mut buf, w, h, x as isize, y, 0);
+                    }
+                }
+            }
+        }
+        let res = trace_rgba(&buf, w, h, &TraceOptions::default()).expect("trace succeeds");
+        assert_eq!(res.primitives.len(), 11 + 8 + 6);
+        let line = |p: &TracedPrimitive| matches!(p, TracedPrimitive::Line { .. });
+        assert!(res.primitives.iter().all(line), "{:?}", res.primitives);
+    }
+
+    #[test]
+    fn a_shape_with_a_hole_is_not_filled_up() {
+        let (w, h) = (200, 120);
+        let mut buf = white_canvas(w, h);
+        draw_circle(&mut buf, w, h, 60.0, 60.0, 0.0, 24.0);
+        for y in 57..64 {
+            for x in 62..69 {
+                set_px(&mut buf, w, h, x, y, 255);
+            }
+        }
+        draw_circle(&mut buf, w, h, 140.0, 60.0, 0.0, 24.0);
+        set_px(&mut buf, w, h, 150, 60, 255);
+        let found =
+            solids(&trace_rgba(&buf, w, h, &TraceOptions::default()).expect("trace succeeds"));
+        assert_eq!(
+            found.len(),
+            1,
+            "a speck of paper is no hole, a window is: {found:?}"
+        );
+        assert!(
+            found[0][0] > 100.0,
+            "the shape with the window is not filled: {found:?}"
         );
     }
 

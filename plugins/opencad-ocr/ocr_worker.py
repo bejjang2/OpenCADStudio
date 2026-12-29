@@ -15,14 +15,16 @@ Protocol (`OCS_OCR_COMMAND="python3 plugins/opencad-ocr/ocr_worker.py"`):
 Backends tried in order (override with `OCS_OCR_BACKEND`):
   1. gemini (Google Gemini Vision via `google-genai` Interactions API; activates
      when `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set and `google-genai` is installed)
-  2. rapidocr_onnxruntime (fast, lightweight ONNX PaddleOCR models supporting Korean/English)
+  2. rapidocr (ONNX PaddleOCR; its Korean model is downloaded once, on first use)
   3. paddleocr (PP-OCR with lang="korean")
   4. tesseract CLI (`tesseract <png> stdout -l kor+eng --psm 11 tsv`, falling back to `eng`)
+  5. rapidocr-onnxruntime (the older RapidOCR package; its models read no Hangul)
 
 Environment variables for Gemini Vision:
   GEMINI_API_KEY / GOOGLE_API_KEY  API key (never hardcoded)
   OCS_OCR_GEMINI_MODEL             Model ID (default: `gemini-helium`)
-  OCS_OCR_BACKEND                  Preferred backend (`gemini`, `rapidocr`, `paddleocr`, `tesseract`)
+  OCS_OCR_BACKEND                  Preferred backend (`gemini`, `rapidocr`, `paddleocr`, `tesseract`,
+                                   `rapidocr-onnxruntime`)
 
 All recognized text is normalized to Unicode NFC so Korean Hangul never splits
 into decomposed Jamo (NFD).
@@ -226,7 +228,62 @@ def try_gemini(image_path: str, explicit: bool = False) -> dict[str, Any] | None
     }
 
 
+def text_line(box: Any, text: str, score: float) -> dict[str, Any] | None:
+    """One line of RapidOCR output: its four corners, its text, and a score up to 1."""
+    clean = nfc(str(text))
+    xs = [float(p[0]) for p in box]
+    ys = [float(p[1]) for p in box]
+    x0, x1 = int(round(min(xs))), int(round(max(xs)))
+    y0, y1 = int(round(min(ys))), int(round(max(ys)))
+    w, h = x1 - x0, y1 - y0
+    if not clean or w <= 0 or h <= 0:
+        return None
+    return {
+        "text": clean,
+        "x": max(0, x0),
+        "y": max(0, y0),
+        "width": w,
+        "height": h,
+        "confidence": float(score) * 100.0,
+    }
+
+
 def try_rapidocr(image_path: str, explicit: bool = False) -> dict[str, Any] | None:
+    try:
+        from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # type: ignore
+    except ImportError:
+        if explicit:
+            raise RuntimeError(
+                "`rapidocr` is not installed. Run: pip install rapidocr onnxruntime "
+                "(the older `rapidocr-onnxruntime` package reads no Hangul)"
+            )
+        return None
+
+    ocr = RapidOCR(
+        params={
+            # The models inside the package read no Hangul.
+            "Rec.lang_type": LangRec.KOREAN,
+            "Rec.ocr_version": OCRVersion.PPOCRV5,
+            "Rec.model_type": ModelType.MOBILE,
+            # An A3 page at 300 dpi fits; at the usual 2000 pixels small text is lost.
+            "Global.max_side_len": 5000,
+            # Drawings have no upside-down text, but small Hangul was taken for it.
+            "Global.use_cls": False,
+            "Global.log_level": "warning",
+        }
+    )
+    found = ocr(image_path)
+    lines = []
+    if found.boxes is not None:
+        lines = [text_line(*item) for item in zip(found.boxes, found.txts, found.scores)]
+    return {
+        "engine": "rapidocr (korean)",
+        "warning": None,
+        "lines": [line for line in lines if line],
+    }
+
+
+def try_rapidocr_onnxruntime(image_path: str, explicit: bool = False) -> dict[str, Any] | None:
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
     except ImportError:
@@ -234,32 +291,16 @@ def try_rapidocr(image_path: str, explicit: bool = False) -> dict[str, Any] | No
             raise RuntimeError("`rapidocr-onnxruntime` is not installed.")
         return None
 
-    ocr = RapidOCR()
-    result, _ = ocr(image_path)
-    lines: list[dict[str, Any]] = []
-    if result:
-        for box, text, score in result:
-            clean = nfc(str(text))
-            if not clean:
-                continue
-            xs = [float(p[0]) for p in box]
-            ys = [float(p[1]) for p in box]
-            x0, x1 = int(round(min(xs))), int(round(max(xs)))
-            y0, y1 = int(round(min(ys))), int(round(max(ys)))
-            w, h = max(0, x1 - x0), max(0, y1 - y0)
-            if w == 0 or h == 0:
-                continue
-            lines.append(
-                {
-                    "text": clean,
-                    "x": max(0, x0),
-                    "y": max(0, y0),
-                    "width": w,
-                    "height": h,
-                    "confidence": float(score) * 100.0,
-                }
-            )
-    return {"engine": "rapidocr-onnxruntime", "warning": None, "lines": lines}
+    found, _ = RapidOCR()(image_path)
+    lines = [text_line(*item) for item in found or []]
+    return {
+        "engine": "rapidocr-onnxruntime",
+        "warning": (
+            "`rapidocr-onnxruntime` reads no Hangul. "
+            "For Korean drawings run: pip install rapidocr onnxruntime"
+        ),
+        "lines": [line for line in lines if line],
+    }
 
 
 def try_paddleocr(image_path: str, explicit: bool = False) -> dict[str, Any] | None:
@@ -390,13 +431,14 @@ def main(argv: list[str]) -> int:
         ("rapidocr", try_rapidocr),
         ("paddleocr", try_paddleocr),
         ("tesseract", try_tesseract),
+        ("rapidocr-onnxruntime", try_rapidocr_onnxruntime),
     ]
     if preferred:
         matching = [pair for pair in runners if pair[0] == preferred]
         if not matching:
             sys.stderr.write(
                 f"Unknown OCS_OCR_BACKEND '{preferred}'. "
-                "Use one of: gemini, rapidocr, paddleocr, tesseract.\n"
+                f"Use one of: {', '.join(name for name, _ in runners)}.\n"
             )
             return 2
         try:
@@ -421,10 +463,14 @@ def main(argv: list[str]) -> int:
 
     sys.stderr.write(
         "No OCR backend available. Set `GEMINI_API_KEY` + install `google-genai`, "
-        "or install `rapidocr-onnxruntime`, `paddleocr`, or system `tesseract` + `tesseract-ocr-kor`.\n"
+        "or install `rapidocr` + `onnxruntime`, `paddleocr`, or system `tesseract` + `tesseract-ocr-kor`.\n"
     )
     return 1
 
 
 if __name__ == "__main__":
+    # OpenCADStudio reads UTF-8, but Python on Windows writes the code page of the
+    # system (CP949 in Korea) to a pipe.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     raise SystemExit(main(sys.argv))

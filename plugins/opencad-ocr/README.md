@@ -33,13 +33,29 @@ export OCS_OCR_COMMAND="python3 /path/to/OpenCADStudio/plugins/opencad-ocr/ocr_w
 
 `tesseract`가 `PATH`에 있으면 별도 환경 변수 없이 `PDFIMPORTOCR = 1` 또는 `RASTERTRACE OCR`로 바로 동작합니다.
 
-### 방법 3: PP-OCR / RapidOCR ONNX (완전 오프라인 고정밀 검출)
+### 방법 3: RapidOCR 한국어 모델 (도면이 PC 밖으로 나가지 않음)
 ```bash
-pip install rapidocr-onnxruntime
+pip install rapidocr onnxruntime
 # 또는 PaddleOCR 한국어 모델:
 # pip install paddleocr
+export OCS_OCR_BACKEND="rapidocr"
 export OCS_OCR_COMMAND="python3 /path/to/OpenCADStudio/plugins/opencad-ocr/ocr_worker.py"
 ```
+- 처음 쓸 때 한 번 한국어 인식 모델(13MB)을 `modelscope.cn`에서 내려받습니다. 그 뒤로는 인터넷이 없어도 됩니다.
+- 예전 패키지 `rapidocr-onnxruntime`에 든 모델은 **한글을 읽지 못합니다**. 다른 엔진이 하나도 없을 때만 쓰고 경고를 냅니다.
+- 도면 기호를 글자로 잘못 읽을 때가 있으므로, 결과를 [`PDFCSVEXPORT`](../../docs/wiki/commands/PDFCSVEXPORT.md)로 열어 확인하세요.
+
+### Windows에서 설정하기
+`python3` 대신 `python`을 씁니다. PowerShell에서 한 번 실행하고 OpenCADStudio를 다시 켜면 됩니다.
+```powershell
+pip install rapidocr onnxruntime
+[Environment]::SetEnvironmentVariable("OCS_OCR_BACKEND", "rapidocr", "User")
+[Environment]::SetEnvironmentVariable("OCS_OCR_COMMAND", 'python "C:\경로\OpenCADStudio\plugins\opencad-ocr\ocr_worker.py"', "User")
+```
+
+### 엔진을 고르는 순서
+`OCS_OCR_BACKEND`를 정하지 않으면 Gemini → RapidOCR → PaddleOCR → Tesseract 순서로 쓸 수 있는 것을 씁니다.
+**`GEMINI_API_KEY`가 설정되어 있고 `google-genai`가 설치되어 있으면 도면 그림이 Google로 전송됩니다.** 밖으로 내보내면 안 되는 도면이면 `OCS_OCR_BACKEND`를 `rapidocr`처럼 PC 안에서 도는 엔진으로 정하세요.
 
 ## JSON IPC 프로토콜 (`json-boxes-v1`)
 사용자 정의 OCR 엔진도 `OCS_OCR_COMMAND`로 연결할 수 있습니다. OpenCADStudio는 임시 PNG 파일 경로를 마지막 인자로 전달하며, 표준 출력(UTF-8 JSON)으로 다음 형식을 읽습니다:

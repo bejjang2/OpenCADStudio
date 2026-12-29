@@ -99,6 +99,7 @@ pub fn extract_outlines(img: &BinaryImage) -> Vec<RawChain> {
                     points,
                     closed,
                     width_px: 1.0,
+                    meets: [None; 2],
                 });
             }
         }

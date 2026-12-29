@@ -11,11 +11,13 @@ use hayro::hayro_interpret::pattern::{Pattern, TilingPattern};
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
-    ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, LumaData, Paint, SoftMask,
 };
 use hayro::hayro_syntax::content::ops::TypedInstruction;
 use hayro::hayro_syntax::object::Name;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
+
+use super::pdf_image::{self, Grid};
 
 /// One segment of a path, in page inches.
 #[derive(Clone, Debug, PartialEq)]
@@ -89,7 +91,7 @@ pub struct PdfText {
 }
 
 /// A raster image drawn on a page: its pixels and where they land.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PdfImage {
     /// Straight RGBA, rows from the top.
     pub rgba: Vec<u8>,
@@ -533,6 +535,7 @@ fn read_page_with(path: &str, page: &str, images: bool) -> Option<PageVectors> {
     device.finish_text();
     assign_pens(page, initial, &mut device);
     merge_fill_and_stroke(page, &mut device);
+    join_pieces(&mut device);
 
     // Base font names in the order the content stream selects them; glyph
     // fonts are matched to them in their order of first use.
@@ -642,6 +645,35 @@ fn merge_fill_and_stroke(page: &hayro::hayro_syntax::page::Page<'_>, device: &mu
         match *drawn {
             Drawn::Path(i) if gone[i] => continue,
             Drawn::Path(i) => order.push(Drawn::Path(new_index[i])),
+            other => order.push(other),
+        }
+        marks.push(*mark);
+    }
+    device.order = order;
+    device.oc_marks = marks;
+}
+
+/// The pieces of a scanned page become one image (see [`pdf_image`]).
+fn join_pieces(device: &mut Collector) {
+    if !device.pieces.contains(&true) {
+        return;
+    }
+    let mut sections = vec![0; device.images.len()];
+    for (drawn, mark) in device.order.iter().zip(&device.oc_marks) {
+        if let Drawn::Image(i) = *drawn {
+            sections[i] = *mark;
+        }
+    }
+    let images = std::mem::take(&mut device.images);
+    let (images, places) = pdf_image::join(images, &device.pieces, &sections);
+    device.images = images;
+    let (mut order, mut marks) = (Vec::new(), Vec::new());
+    for (drawn, mark) in device.order.iter().zip(&device.oc_marks) {
+        match *drawn {
+            Drawn::Image(i) => match places[i] {
+                Some(i) => order.push(Drawn::Image(i)),
+                None => continue,
+            },
             other => order.push(other),
         }
         marks.push(*mark);
@@ -1150,6 +1182,8 @@ struct Collector {
     font_order: Vec<u128>,
     want_images: bool,
     images: Vec<PdfImage>,
+    /// Whether each image is a piece of a scanned page.
+    pieces: Vec<bool>,
     order: Vec<Drawn>,
     oc_marks: Vec<usize>,
     /// Each path the interpreter drew, in order: the index of the path it
@@ -1473,12 +1507,21 @@ impl<'a> Device<'a> for Collector {
     }
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
         let transform = props.transform;
-        let Image::Raster(raster) = image else {
-            return;
-        };
         if !self.want_images {
             return;
         }
+        let raster = match image {
+            Image::Raster(raster) => raster,
+            Image::Stencil(stencil) => {
+                if !self.collecting_tile_images {
+                    stencil.with_stencil(
+                        |mask, paint| self.one_bit(&mask, rgb(paint), transform),
+                        None,
+                    );
+                }
+                return;
+            }
+        };
         let clip = if self.collecting_tile_images {
             let Some(Some(clip)) = self.clips.last() else {
                 return;
@@ -1505,23 +1548,34 @@ impl<'a> Device<'a> for Collector {
         } else {
             None
         };
-        let mut decoded: Option<PdfImage> = None;
+        let mut decoded: Option<(PdfImage, bool)> = None;
         raster.with_rgba(
             |data, alpha| {
                 use hayro::hayro_interpret::ImageData;
-                let (w, h) = (data.width(), data.height());
-                let pixels = match &data {
-                    ImageData::Rgb(rgb) => RasterPixels::Rgb(&rgb.data),
-                    ImageData::Luma(luma) => RasterPixels::Luma(&luma.data),
+                let from = (data.width(), data.height());
+                let mask = alpha.as_ref().map_or(from, |a| (a.width, a.height));
+                let grid = Grid::of(from, mask, MAX_PDF_IMAGE_PIXELS);
+                let (channels, bytes) = match &data {
+                    ImageData::Rgb(rgb) => (3, &rgb.data),
+                    ImageData::Luma(luma) => (1, &luma.data),
                 };
-                let alpha_slice = alpha
-                    .as_ref()
-                    .filter(|a| a.width == w && a.height == h)
-                    .map(|a| a.data.as_slice());
-                let Some(mut rgba) = assemble_rgba(w, h, pixels, alpha_slice) else {
+                let Some(bytes) = grid.read(bytes, channels, from) else {
                     return;
                 };
+                let pixels = match &data {
+                    ImageData::Rgb(_) => RasterPixels::Rgb(&bytes),
+                    ImageData::Luma(_) => RasterPixels::Luma(&bytes),
+                };
+                let seen = alpha.as_ref().and_then(|a| grid.read(&a.data, 1, mask));
+                let (w, h) = grid.size();
+                let Some(mut rgba) = assemble_rgba(w, h, pixels, seen.as_deref()) else {
+                    return;
+                };
+                // Colours behind a finer one-bit mask are a piece of a page.
+                let piece = pdf_image::pixels(mask) > pdf_image::pixels(from)
+                    && alpha.is_some_and(|a| a.data.iter().all(|a| matches!(a, 0 | 255)));
                 // The transform maps pixel space (y down) onto the page.
+                let transform = grid.on_page(from, transform);
                 let at = |x: f64, y: f64| pt(transform * Point::new(x, y));
                 if let Some(clip) = clip {
                     let mut any_visible = false;
@@ -1537,23 +1591,12 @@ impl<'a> Device<'a> for Collector {
                         return;
                     }
                 }
-                let (wf, hf) = (w as f64, h as f64);
-                let (o, x1, y1) = (at(0.0, hf), at(wf, hf), at(0.0, 0.0));
-                decoded = Some(PdfImage {
-                    rgba,
-                    width: w,
-                    height: h,
-                    origin: o,
-                    u: [(x1[0] - o[0]) / wf, (x1[1] - o[1]) / wf],
-                    v: [(y1[0] - o[0]) / hf, (y1[1] - o[1]) / hf],
-                });
+                decoded = Some((placed(rgba, (w, h), transform), piece));
             },
             None,
         );
-        if let Some(image) = decoded {
-            self.order.push(Drawn::Image(self.images.len()));
-            self.oc_marks.push(self.oc_sections);
-            self.images.push(image);
+        if let Some((image, piece)) = decoded {
+            self.push_image(image, piece);
         }
     }
     fn pop_clip(&mut self) {
@@ -1566,7 +1609,7 @@ impl<'a> Device<'a> for Collector {
 }
 
 /// Maximum raster pixels accepted for one PDF underlay image (256 MiB RGBA).
-const MAX_PDF_IMAGE_PIXELS: usize = 64 * 1024 * 1024;
+pub(super) const MAX_PDF_IMAGE_PIXELS: usize = 64 * 1024 * 1024;
 
 enum RasterPixels<'a> {
     Rgb(&'a [u8]),
@@ -1615,7 +1658,43 @@ fn assemble_rgba(
     Some(rgba)
 }
 
+/// An image of `w` × `h` pixels whose pixel space (y down) `transform` takes
+/// onto the page.
+fn placed(rgba: Vec<u8>, (w, h): (u32, u32), transform: Affine) -> PdfImage {
+    let at = |x: f64, y: f64| pt(transform * Point::new(x, y));
+    let (wf, hf) = (w as f64, h as f64);
+    let (o, x1, y1) = (at(0.0, hf), at(wf, hf), at(0.0, 0.0));
+    PdfImage {
+        rgba,
+        width: w,
+        height: h,
+        origin: o,
+        u: [(x1[0] - o[0]) / wf, (x1[1] - o[1]) / wf],
+        v: [(y1[0] - o[0]) / hf, (y1[1] - o[1]) / hf],
+    }
+}
+
 impl Collector {
+    fn push_image(&mut self, image: PdfImage, piece: bool) {
+        self.order.push(Drawn::Image(self.images.len()));
+        self.oc_marks.push(self.oc_sections);
+        self.images.push(image);
+        self.pieces.push(piece);
+    }
+
+    /// A one-bit image: `color` where the mask is set.
+    fn one_bit(&mut self, mask: &LumaData, color: [u8; 3], transform: Affine) {
+        let from = (mask.width, mask.height);
+        let grid = Grid::of(from, from, MAX_PDF_IMAGE_PIXELS);
+        if let Some(mask) = grid.read(&mask.data, 1, from) {
+            let rgba = pdf_image::painted(&mask, color);
+            self.push_image(
+                placed(rgba, grid.size(), grid.on_page(from, transform)),
+                true,
+            );
+        }
+    }
+
     /// One glyph of a run, at `full` (its transform onto the page).
     fn glyph(&mut self, glyph: &Glyph<'_>, full: Affine, paint: &Paint<'_>) {
         let Glyph::Outline(outline) = glyph else {
@@ -2443,6 +2522,155 @@ mod tests {
         // The snapping read leaves images out.
         let path = source("image-snap", page.bytes());
         assert!(page_vectors(&path, "1").expect("a page").images.is_empty());
+    }
+
+    /// A grey image, its rows from the top.
+    fn grey(width: u32, height: u32, more: &str, hex: &str) -> String {
+        let dict = format!(
+            "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray \
+             /BitsPerComponent 8 /Filter /ASCIIHexDecode {more}"
+        );
+        stream(&dict, &format!("{hex}>"))
+    }
+
+    /// A one-bit image that paints where its bits are 0, each row in whole bytes.
+    fn one_bit(width: u32, height: u32, hex: &str) -> String {
+        let dict = format!(
+            "/Type /XObject /Subtype /Image /ImageMask true /Width {width} /Height {height} \
+             /BitsPerComponent 1 /Filter /ASCIIHexDecode"
+        );
+        stream(&dict, &format!("{hex}>"))
+    }
+
+    /// The rows of an image from the top: `.` where it is clear, else a letter
+    /// for red, green, blue, black and white, or the first digit of a grey.
+    fn rows(image: &PdfImage) -> Vec<String> {
+        let letter = |p: &[u8]| match *p {
+            [.., 0] => '.',
+            [255, 0, 0, 255] => 'R',
+            [0, 255, 0, 255] => 'G',
+            [0, 0, 255, 255] => 'B',
+            [0, 0, 0, 255] => 'K',
+            [255, 255, 255, 255] => 'W',
+            [r, g, b, 255] if r == g && g == b => char::from_digit(u32::from(r) / 16, 16).unwrap(),
+            _ => '?',
+        };
+        image
+            .rgba
+            .chunks_exact(image.width as usize * 4)
+            .map(|row| row.chunks_exact(4).map(letter).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_one_bit_image_is_read_in_the_colour_it_paints() {
+        let page = Pdf {
+            content: "q 1 0 0 rg 144 0 0 72 72 72 cm /Im1 Do Q",
+            resources: "/XObject << /Im1 5 0 R >>",
+            objects: &[one_bit(2, 1, "40")],
+            ..Pdf::default()
+        }
+        .read("one-bit");
+        assert_eq!(page.images.len(), 1);
+        let image = &page.images[0];
+        assert_eq!(rows(image), ["R."]);
+        assert_point(image.origin, [1.0, 1.0], "image origin");
+        assert_point(image.u, [1.0, 0.0], "one pixel along");
+        assert_point(image.v, [0.0, 1.0], "one pixel up");
+        assert_eq!(page.order, [Drawn::Image(0)]);
+    }
+
+    /// As an office scanner writes a page: a coarse photo of the paper, then
+    /// the lettering over it in finer one-bit pieces, each in a colour of its own.
+    #[test]
+    fn one_bit_pieces_go_onto_the_photo_under_them() {
+        let page = Pdf {
+            content: "q 144 0 0 144 72 72 cm /Paper Do Q \
+                      0 0 1 rg q 72 0 0 72 72 72 cm /Piece Do Q \
+                      72 72 m 144 72 l S \
+                      1 0 0 rg q 72 0 0 72 144 144 cm /Piece Do Q",
+            resources: "/XObject << /Paper 5 0 R /Piece 6 0 R >>",
+            objects: &[grey(2, 2, "", "FFFFFFCC"), one_bit(2, 2, "4080")],
+            ..Pdf::default()
+        }
+        .read("pieces-on-a-photo");
+        assert_eq!(page.images.len(), 1);
+        let image = &page.images[0];
+        assert_eq!(rows(image), ["WWRW", "WWWR", "BWcc", "WBcc"]);
+        assert_point(image.origin, [1.0, 1.0], "image origin");
+        assert_point(image.u, [0.5, 0.0], "one pixel along");
+        assert_point(image.v, [0.0, 0.5], "one pixel up");
+        assert_eq!(page.order, [Drawn::Image(0), Drawn::Path(0)]);
+        assert_eq!(page.oc_marks.len(), 2);
+    }
+
+    /// Other scanners put the colours in a coarse image behind a finer mask.
+    #[test]
+    fn a_coarse_image_is_seen_through_its_finer_mask() {
+        let page = Pdf {
+            content: "q 144 0 0 144 72 72 cm /Paper Do Q \
+                      q 144 0 0 144 72 72 cm /Ink Do Q",
+            resources: "/XObject << /Paper 5 0 R /Ink 6 0 R >>",
+            objects: &[
+                grey(1, 1, "", "FF"),
+                grey(1, 1, "/Mask 7 0 R", "00"),
+                one_bit(2, 2, "4080"),
+            ],
+            ..Pdf::default()
+        }
+        .read("finer-mask");
+        assert_eq!(page.images.len(), 1);
+        assert_eq!(rows(&page.images[0]), ["KW", "WK"]);
+    }
+
+    #[test]
+    fn one_bit_strips_without_a_photo_become_one_image() {
+        let page = Pdf {
+            content: "0 g q 144 0 0 72 72 144 cm /Top Do Q q 144 0 0 72 72 72 cm /Low Do Q",
+            resources: "/XObject << /Top 5 0 R /Low 6 0 R >>",
+            objects: &[one_bit(2, 1, "40"), one_bit(2, 1, "80")],
+            ..Pdf::default()
+        }
+        .read("one-bit-strips");
+        assert_eq!(page.images.len(), 1);
+        assert_eq!(rows(&page.images[0]), ["K.", ".K"]);
+        assert_point(page.images[0].origin, [1.0, 1.0], "image origin");
+        assert_eq!(page.order, [Drawn::Image(0)]);
+    }
+
+    #[test]
+    fn one_bit_images_that_are_no_parts_of_a_page_stay_apart() {
+        // Two icons far from each other, and one that is half over a picture.
+        let page = Pdf {
+            content: "q 72 0 0 72 288 288 cm /Picture Do Q 0 g \
+                      q 14.4 0 0 7.2 72 72 cm /Icon Do Q q 14.4 0 0 7.2 432 72 cm /Icon Do Q \
+                      q 14.4 0 0 7.2 352.8 288 cm /Icon Do Q",
+            resources: "/XObject << /Picture 5 0 R /Icon 6 0 R >>",
+            objects: &[grey(32, 32, "", &"CC".repeat(32 * 32)), one_bit(2, 1, "40")],
+            ..Pdf::default()
+        }
+        .read("one-bit-icons");
+        let sizes: Vec<_> = page.images.iter().map(|i| (i.width, i.height)).collect();
+        assert_eq!(sizes, [(32, 32), (2, 1), (2, 1), (2, 1)]);
+        assert_eq!(page.order, (0..4).map(Drawn::Image).collect::<Vec<_>>());
+
+        // A piece on a layer of its own is not put onto the paper.
+        let page = Pdf {
+            content: "q 144 0 0 72 72 72 cm /Paper Do Q /OC /Notes BDC 0 g \
+                      q 144 0 0 72 72 72 cm /Note Do Q EMC",
+            resources: "/XObject << /Paper 5 0 R /Note 6 0 R >> /Properties << /Notes 7 0 R >>",
+            objects: &[
+                grey(1, 1, "", "FF"),
+                one_bit(2, 1, "40"),
+                "<< /Type /OCG /Name (Notes) >>".into(),
+            ],
+            ..Pdf::default()
+        }
+        .read("one-bit-layer");
+        assert_eq!(
+            page.images.iter().map(rows).collect::<Vec<_>>(),
+            [["W"], ["K."]]
+        );
     }
 
     #[test]

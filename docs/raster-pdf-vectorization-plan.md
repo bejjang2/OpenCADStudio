@@ -124,7 +124,7 @@ pub struct TraceOptions {
     pub ortho_snap_deg: Option<f64>,// 기본 Some(2.5)
     pub gap_bridge_px: f64,         // 기본 3.0
     pub min_length_px: f64,         // 기본 3.0
-    pub max_pixels: usize,          // 기본 25_000_000
+    pub max_pixels: usize,          // 기본 25_000_000 (넘으면 정수배로 줄여 딴 뒤 원래 크기로 되돌림)
     pub max_primitives: usize,      // 기본 65_536
 }
 
@@ -134,6 +134,7 @@ pub enum TracedPrimitive {
     Arc { center: [f64; 2], radius: f64, start_angle: f64, end_angle: f64, width_px: f64 },
     Circle { center: [f64; 2], radius: f64, width_px: f64 },
     Polyline { points: Vec<[f64; 2]>, closed: bool, width_px: f64 },
+    Solid { points: Vec<[f64; 2]> },  // 속이 찬 점·화살촉의 윤곽
 }
 
 pub struct TraceResult {
@@ -155,6 +156,9 @@ pub fn trace_rgba(rgba: &[u8], width: usize, height: usize, opts: &TraceOptions)
 - **거리 변환(2-pass Chamfer / Euclidean 근사)**: 원래 선 두께(`width_px`) 저장
 - **Guo-Hall / Zhang-Suen 세선화**: 연결성을 보존하며 1px 골격 추출
 - **그래프 추적**: 끝점/분기점 기반 체인 추적 및 짧은 스퍼(잔가지) 제거
+
+#### [NEW] `crates/ocs_raster_trace/src/solids.rs`
+- **속이 찬 표시**: 세선화하면 점으로 줄어 사라지는 점(●)·화살촉을 세선화 전에 떼어 내 `Solid`로 남기고, 붙어 있던 선은 표시 안까지 곧게 이음
 
 #### [NEW] `crates/ocs_raster_trace/src/outline.rs`
 - Marching Squares 기반 폐곡선 외곽선(`Polyline { closed: true }`) 추출
@@ -251,7 +255,7 @@ pub fn trace_rgba(rgba: &[u8], width: usize, height: usize, opts: &TraceOptions)
    - 수평/수직 직사각형(두께 5px) → 중심선 4개 `Line` 복원, 좌표 오차 `≤ 1.5px`, `width_px` 근사 검증
    - 원(반지름 40px, 두께 3px) → `Circle` 1개 또는 근사 폐루프 검증
    - 기울어진(3°) 직사각형 + 그림자 그라데이션 + 점 노이즈 → Sauvola 이진화 + 노이즈 제거 + 직교 스냅 검증
-   - `max_pixels` / `max_primitives` 상한 초과 시 패닉 없이 안전 오류/절단 반환 검증
+   - `max_pixels` 초과 시 줄여서 따기, `max_primitives` 초과 시 절단 반환 검증
 2. **한글 무손실(E2E) 자동 테스트** (필수 게이트):
    ```sh
    cargo test -p ocs_commands pdf_import

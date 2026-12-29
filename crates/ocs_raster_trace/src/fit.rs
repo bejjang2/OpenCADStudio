@@ -200,6 +200,25 @@ fn fit_circle(points: &[[f64; 2]]) -> Option<([f64; 2], f64, f64)> {
     Some(([cx, cy], r, max_err))
 }
 
+/// Lead the ends of a line that met a filled mark straight on until beside its
+/// middle, so that the line on both sides of a dot stays one line.
+fn lead_on(points: &mut [[f64; 2]], meets: [Option<[f64; 2]>; 2]) {
+    let last = points.len() - 1;
+    for (middle, end, before) in [(meets[0], 0, 1), (meets[1], last, last - 1)] {
+        let Some(middle) = middle else {
+            continue;
+        };
+        let from = points[before];
+        let along = [points[end][0] - from[0], points[end][1] - from[1]];
+        let to_middle = [middle[0] - from[0], middle[1] - from[1]];
+        let t = (to_middle[0] * along[0] + to_middle[1] * along[1])
+            / (along[0] * along[0] + along[1] * along[1]);
+        if t > 1.0 {
+            points[end] = [from[0] + along[0] * t, from[1] + along[1] * t];
+        }
+    }
+}
+
 fn chain_length(points: &[[f64; 2]]) -> f64 {
     points.windows(2).map(|w| dist(w[0], w[1])).sum()
 }
@@ -343,6 +362,10 @@ pub fn fit_chains(chains: &[RawChain], opts: &TraceOptions) -> (Vec<TracedPrimit
             }
         }
 
+        if !chain.closed {
+            lead_on(&mut simp, chain.meets);
+        }
+
         if simp.len() == 2 {
             let (a, b) = (simp[0], simp[1]);
             if dist(a, b) >= opts.min_length_px {
@@ -360,7 +383,19 @@ pub fn fit_chains(chains: &[RawChain], opts: &TraceOptions) -> (Vec<TracedPrimit
                 if let Some((center, radius, max_err)) = fit_circle(&chain.points) {
                     let chord = dist(chain.points[0], *chain.points.last().unwrap());
                     let tol = (radius * 0.06).clamp(1.0, 2.5);
-                    if max_err <= tol && radius > chord * 0.45 && radius < chord * 8.0 {
+                    // A line with an end that bends aside is also near some arc: an
+                    // arc has to follow the points far better than a line does.
+                    let first = chain.points[0];
+                    let last = chain.points[chain.points.len() - 1];
+                    let bow = chain
+                        .points
+                        .iter()
+                        .map(|&p| perp_dist(p, first, last))
+                        .fold(0.0, f64::max);
+                    if max_err <= tol.min(bow * 0.5)
+                        && radius > chord * 0.45
+                        && radius < chord * 8.0
+                    {
                         if let Some((start_angle, end_angle)) =
                             fit_arc_angles(&chain.points, center, radius)
                         {

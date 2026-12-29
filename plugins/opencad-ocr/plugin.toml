@@ -10,4 +10,4 @@ license = "GPL-3.0-or-later"
 protocol = "json-boxes-v1"
 entrypoint = "python3 ocr_worker.py"
 languages = ["kor", "eng"]
-backends = ["gemini", "rapidocr-onnxruntime", "paddleocr", "tesseract"]
+backends = ["gemini", "rapidocr", "paddleocr", "tesseract", "rapidocr-onnxruntime"]

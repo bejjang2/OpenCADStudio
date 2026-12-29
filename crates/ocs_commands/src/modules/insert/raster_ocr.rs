@@ -364,6 +364,60 @@ pub fn ocr_lines_to_mtext(
     (out, needs_korean_style)
 }
 
+/// The least difference in brightness between ink and paper.
+const LEAST_CONTRAST: u8 = 40;
+
+/// Engines leave margins of their own around a text (RapidOCR makes its boxes
+/// nearly half as high again), but the box gives the text its height.
+#[cfg(not(target_arch = "wasm32"))]
+fn fit_to_ink(line: OcrLine, image: &image::RgbImage) -> OcrLine {
+    let end = |start: usize, size: usize, all: u32| start.saturating_add(size).min(all as usize);
+    let (right, low) = (
+        end(line.x, line.width, image.width()),
+        end(line.y, line.height, image.height()),
+    );
+    let brightness = |x: usize, y: usize| {
+        let [r, g, b] = image.get_pixel(x as u32, y as u32).0.map(u32::from);
+        ((299 * r + 587 * g + 114 * b) / 1000) as u8
+    };
+    let pixels = || (line.y..low).flat_map(|y| (line.x..right).map(move |x| (x, y)));
+    let (dark, bright) = pixels()
+        .map(|(x, y)| brightness(x, y))
+        .fold((u8::MAX, 0), |(dark, bright), b| {
+            (dark.min(b), bright.max(b))
+        });
+    if bright.saturating_sub(dark) < LEAST_CONTRAST {
+        return line;
+    }
+    let middle = dark + (bright - dark) / 2;
+    let ink = || pixels().filter(|&(x, y)| brightness(x, y) <= middle);
+    let (x0, y0, x1, y1) = ink().fold((right, low, 0, 0), |(x0, y0, x1, y1), (x, y)| {
+        (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1))
+    });
+    OcrLine {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+        ..line
+    }
+}
+
+/// A program of which no console window opens and whose Python writes UTF-8:
+/// on Windows it writes the code page of the system, which garbles Hangul.
+#[cfg(not(target_arch = "wasm32"))]
+fn ocr_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env("PYTHONUTF8", "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Native out-of-process OCR invocation (`OCS_OCR_COMMAND` plugin worker or
 /// system `tesseract` CLI with `kor+eng`). Keeps the core binary and WASM
 /// bundle completely free of heavy OCR models.
@@ -375,7 +429,6 @@ pub fn run_ocr_rgba(
     custom_cmd: Option<&str>,
 ) -> Result<OcrPageResult, String> {
     use std::path::PathBuf;
-    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -402,8 +455,15 @@ pub fn run_ocr_rgba(
     ));
     let _guard = TempFileGuard(tmp_path.clone());
 
-    let img_buf: image::RgbaImage = image::ImageBuffer::from_raw(width, height, rgba.to_vec())
-        .ok_or_else(|| "Failed to construct RGBA image for OCR".to_string())?;
+    // A one-bit scan is ink on clear paper. An engine that does not know of
+    // transparency would see the ink everywhere.
+    let on_white = |p: &[u8]| {
+        let alpha = u32::from(p[3]);
+        [p[0], p[1], p[2]].map(|c| ((u32::from(c) * alpha + 255 * (255 - alpha)) / 255) as u8)
+    };
+    let rgb = rgba.chunks_exact(4).flat_map(on_white).collect();
+    let img_buf: image::RgbImage = image::ImageBuffer::from_raw(width, height, rgb)
+        .ok_or_else(|| "Failed to construct RGB image for OCR".to_string())?;
     img_buf
         .save_with_format(&tmp_path, image::ImageFormat::Png)
         .map_err(|e| format!("Failed to write temporary OCR PNG: {e}"))?;
@@ -420,7 +480,7 @@ pub fn run_ocr_rgba(
         let Some((program, args)) = parts.split_first() else {
             return Err("OCS_OCR_COMMAND is empty".to_string());
         };
-        let output = Command::new(program)
+        let output = ocr_command(program)
             .args(args)
             .arg(&tmp_path)
             .output()
@@ -434,12 +494,18 @@ pub fn run_ocr_rgba(
             ));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        return parse_ocr_json(&stdout);
+        let mut found = parse_ocr_json(&stdout)?;
+        let fitted = found
+            .lines
+            .into_iter()
+            .map(|line| fit_to_ink(line, &img_buf));
+        found.lines = fitted.collect();
+        return Ok(found);
     }
 
     // 2. Fallback to system `tesseract` CLI with Korean + English (`kor+eng`).
     let try_tesseract = |lang: &str| {
-        Command::new("tesseract")
+        ocr_command("tesseract")
             .arg(&tmp_path)
             .arg("stdout")
             .args(["-l", lang, "--psm", "11", "tsv"])
@@ -479,7 +545,7 @@ pub fn run_ocr_rgba(
     }
 
     Err(
-        "No Korean/English OCR backend found. Install `tesseract` with `kor` data (e.g. `tesseract-ocr-kor`) or set `OCS_OCR_COMMAND` to `python3 plugins/opencad-ocr/ocr_worker.py`."
+        "No Korean/English OCR backend found. Install `tesseract` with `kor` data (e.g. `tesseract-ocr-kor`) or set `OCS_OCR_COMMAND` to `python3 plugins/opencad-ocr/ocr_worker.py` (`python` on Windows)."
             .to_string(),
     )
 }
@@ -604,13 +670,48 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn a_text_box_is_fitted_to_the_ink_in_it() {
+        // Grey ink on yellowed paper, found with a wide margin.
+        let image = image::RgbImage::from_fn(100, 60, |x, y| {
+            let ink = (30..70).contains(&x) && (20..35).contains(&y) && (x + y) % 3 != 0;
+            image::Rgb(if ink {
+                [110, 110, 120]
+            } else {
+                [240, 235, 200]
+            })
+        });
+        let line = OcrLine {
+            text: "거실".to_string(),
+            x: 20,
+            y: 10,
+            width: 60,
+            height: 40,
+            confidence: 90.0,
+        };
+        let fitted = fit_to_ink(line.clone(), &image);
+        assert_eq!(
+            (fitted.x, fitted.y, fitted.width, fitted.height),
+            (30, 20, 40, 15)
+        );
+        // Bare paper gives nothing to go by, and a box may reach past the edge.
+        let bare = OcrLine {
+            x: 80,
+            y: 40,
+            width: usize::MAX,
+            height: 500,
+            ..line
+        };
+        assert_eq!(fit_to_ink(bare.clone(), &image), bare);
+    }
+
+    #[test]
     fn run_ocr_rgba_invokes_custom_plugin_worker_ipc() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("mock_ocr.py");
         std::fs::write(
             &script,
-            r#"import json, sys, os
-assert os.path.isfile(sys.argv[1])
+            r#"import json, sys, os, shutil
+shutil.copy(sys.argv[1], os.path.join(os.path.dirname(__file__), "seen.png"))
 print(json.dumps({
     "engine": "mock-kor-ocr",
     "words": [
@@ -620,9 +721,19 @@ print(json.dumps({
 "#,
         )
         .unwrap();
-        let cmd = format!("python3 \"{}\"", script.display());
-        let rgba = vec![255u8; 64 * 48 * 4];
+        // On Windows `python3` is only a hint at the Microsoft Store.
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let cmd = format!("{python} \"{}\"", script.display());
+        // Black ink on clear paper, as a one-bit scan is read.
+        let mut rgba = [0, 0, 0, 0].repeat(64 * 48);
+        rgba[3] = 255;
         let res = run_ocr_rgba(&rgba, 64, 48, Some(&cmd)).expect("mock plugin succeeds");
+        // An engine that knows no transparency still sees the ink.
+        let seen = image::open(dir.path().join("seen.png")).unwrap();
+        assert_eq!(seen.color(), image::ColorType::Rgb8);
+        let (ink, paper) = seen.as_bytes().split_at(3);
+        assert_eq!(ink, [0; 3]);
+        assert!(paper.iter().all(|c| *c == 255));
         assert_eq!(res.engine, "mock-kor-ocr");
         assert_eq!(res.lines.len(), 1);
         assert_eq!(res.lines[0].text, "거실");

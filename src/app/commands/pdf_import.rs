@@ -45,23 +45,115 @@ fn read_and_convert(job: &PdfImportJob, naming: &pdf_import::LayerNaming) -> Pdf
     let mut result =
         crate::scene::model::pdf_vector::page_content_by_layer(&job.path, &job.page, &hidden)
             .map(|content| pdf_import::convert(&content, &geometry_placement, &area, naming));
-    if let Some(import) = result.as_mut().filter(|_| job.settings.embed_images) {
-        let mut skipped = false;
-        for image in import.images.drain(..) {
-            match embedded_raster(&image) {
-                Ok(solids) => import.entities.extend(solids),
-                Err(error) => {
-                    log::warn!("PDFIMPORT: {error}");
-                    skipped = true;
+    let mut push_notice = |msg: String| {
+        notice = Some(match notice.take() {
+            Some(previous) => format!("{previous}\n{msg}"),
+            None => msg,
+        });
+    };
+    if let Some(import) = result.as_mut() {
+        if import.unmapped_glyphs > 0 {
+            push_notice(format!(
+                "PDFIMPORT: {} glyph(s) lacked a Unicode mapping (ToUnicode CMap) in the PDF and could not be restored as text.",
+                import.unmapped_glyphs
+            ));
+        }
+        match job.settings.effective_raster_mode() {
+            pdf_import::RasterMode::Attach => {}
+            pdf_import::RasterMode::EmbedSolids => {
+                let mut skipped = false;
+                for image in import.images.drain(..) {
+                    match embedded_raster(&image) {
+                        Ok(solids) => import.entities.extend(solids),
+                        Err(error) => {
+                            log::warn!("PDFIMPORT: {error}");
+                            skipped = true;
+                        }
+                    }
+                }
+                if skipped {
+                    push_notice(crate::t!("Some PDF images could not be embedded.").into_owned());
                 }
             }
-        }
-        if skipped {
-            let warning = crate::t!("Some PDF images could not be embedded.");
-            notice = Some(match notice {
-                Some(previous) => format!("{previous}\n{warning}"),
-                None => warning.into_owned(),
-            });
+            mode @ (pdf_import::RasterMode::TraceCenterline
+            | pdf_import::RasterMode::TraceOutline) => {
+                let trace_mode = match mode {
+                    pdf_import::RasterMode::TraceCenterline => {
+                        ocs_raster_trace::TraceMode::Centerline
+                    }
+                    _ => ocs_raster_trace::TraceMode::Outline,
+                };
+                let mut skipped = false;
+                let mut truncated = false;
+                let mut ocr_notices: Vec<String> = Vec::new();
+                let placement_scale = underlay.x_scale.abs();
+                for image in import.images.drain(..) {
+                    let ocr_res = if job.settings.ocr_text {
+                        match crate::modules::insert::raster_ocr::run_ocr_rgba(
+                            &image.rgba,
+                            image.width,
+                            image.height,
+                            None,
+                        ) {
+                            Ok(res) => Some(res),
+                            Err(err) => {
+                                ocr_notices.push(format!("PDFIMPORT OCR skipped: {err}"));
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match crate::app::commands::raster_trace::trace_image_import(
+                        &image,
+                        trace_mode,
+                        job.settings.lineweights,
+                        placement_scale,
+                        job.settings.split_width_layers,
+                        ocr_res.as_ref(),
+                    ) {
+                        Ok(out) => {
+                            for (layer_name, color) in out.layers {
+                                if !import.layers.iter().any(|(name, _)| name == &layer_name) {
+                                    import.layers.push((layer_name, color));
+                                }
+                            }
+                            if out.needs_korean_style
+                                && !import
+                                    .text_styles
+                                    .iter()
+                                    .any(|(name, _)| name == "PDF Korean")
+                            {
+                                import.text_styles.push((
+                                    "PDF Korean".to_string(),
+                                    pdf_import::font_file_for_hangul(),
+                                ));
+                            }
+                            ocr_notices.extend(out.warnings);
+                            import.entities.extend(out.entities);
+                            truncated |= out.truncated;
+                        }
+                        Err(error) => {
+                            log::warn!("PDFIMPORT trace: {error}");
+                            skipped = true;
+                        }
+                    }
+                }
+                for msg in ocr_notices {
+                    push_notice(msg);
+                }
+                if skipped {
+                    push_notice(
+                        "PDFIMPORT: some raster images could not be traced to vectors.".to_string(),
+                    );
+                }
+                if truncated {
+                    push_notice(
+                        "PDFIMPORT: raster tracing reached the geometry limit; output was truncated."
+                            .to_string(),
+                    );
+                }
+            }
         }
     }
     PdfConverted {
@@ -743,6 +835,26 @@ fn embedded_raster(
         active = next;
     }
     Ok(solids)
+}
+
+/// Trace a raster image from a PDF page into editable CAD entities (test helper
+/// wrapping `raster_trace::trace_image_import` with default layer/OCR options).
+#[cfg(test)]
+fn traced_raster(
+    image: &pdf_import::ImageImport,
+    mode: ocs_raster_trace::TraceMode,
+    apply_lineweights: bool,
+    placement_scale: f64,
+) -> Result<(Vec<document::EntityType>, bool), String> {
+    let out = crate::app::commands::raster_trace::trace_image_import(
+        image,
+        mode,
+        apply_lineweights,
+        placement_scale,
+        false,
+        None,
+    )?;
+    Ok((out.entities, out.truncated))
 }
 
 /// A file name suffix for an imported image, different per import.
@@ -2275,5 +2387,195 @@ mod pdfimport_tests {
             "{}",
             history(&app)
         );
+    }
+
+    #[test]
+    fn traced_raster_preserves_world_arc_midpoints_and_scale_independent_lineweights() {
+        use document::types::{LineWeight, Vector3};
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+        let (w, h) = (160usize, 160usize);
+        let (cx, cy, r) = (80.0_f64, 80.0_f64, 42.0_f64);
+        // 150 DPI page image placed at 100x architectural scale (e.g. 1:100):
+        // 3 px stroke ≈ 0.51 mm on the PDF page, NOT 51 mm!
+        let placement_scale = 100.0;
+        let px_in = 1.0 / 150.0;
+        let world_step = px_in * placement_scale;
+
+        for (idx, start_rad) in [0.0, FRAC_PI_2, PI, 3.0 * FRAC_PI_2].into_iter().enumerate() {
+            let mut rgba = vec![255u8; w * h * 4];
+            for step in 0..=360 {
+                let a = start_rad + PI * step as f64 / 360.0;
+                let px = cx + r * a.cos();
+                let py = cy + r * a.sin();
+                for dy in -1..=1_isize {
+                    for dx in -1..=1_isize {
+                        let ix = px.round() as isize + dx;
+                        let iy = py.round() as isize + dy;
+                        if ix >= 0 && iy >= 0 && (ix as usize) < w && (iy as usize) < h {
+                            let off = (iy as usize * w + ix as usize) * 4;
+                            rgba[off] = 0;
+                            rgba[off + 1] = 0;
+                            rgba[off + 2] = 0;
+                            rgba[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+            let img = pdf_import::ImageImport {
+                rgba,
+                width: w as u32,
+                height: h as u32,
+                insertion: Vector3::new(10.0, 20.0, 0.0),
+                u: Vector3::new(world_step, 0.0, 0.0),
+                v: Vector3::new(0.0, world_step, 0.0),
+                layer: "PDF_Images".to_string(),
+            };
+            let (entities, truncated) = traced_raster(
+                &img,
+                ocs_raster_trace::TraceMode::Centerline,
+                true,
+                placement_scale,
+            )
+            .expect("trace succeeds");
+            assert!(!truncated);
+            let [EntityType::Arc(arc)] = entities.as_slice() else {
+                panic!("orientation {idx}: expected 1 Arc, got {entities:?}");
+            };
+            assert_eq!(arc.common.layer, "PDF_Geometry");
+            // Lineweight must stay near 0.50 mm (~50), not saturated to 211!
+            match arc.common.line_weight {
+                LineWeight::Value(v) => assert!(
+                    (18..=90).contains(&v),
+                    "expected ~0.50mm lineweight independent of 100x scale, got {v}"
+                ),
+                other => panic!("expected explicit lineweight, got {other:?}"),
+            }
+            // Verify the midpoint of the world CCW arc matches the transformed pixel midpoint.
+            let world_sweep = (arc.end_angle - arc.start_angle).rem_euclid(TAU);
+            let world_mid_ang = arc.start_angle + world_sweep * 0.5;
+            let actual_mid = Vector3::new(
+                arc.center.x + arc.radius * world_mid_ang.cos(),
+                arc.center.y + arc.radius * world_mid_ang.sin(),
+                0.0,
+            );
+            let exp_ang = start_rad + FRAC_PI_2;
+            let exp_px = cx + 0.5 + r * exp_ang.cos();
+            let exp_py = cy + 0.5 + r * exp_ang.sin();
+            let expected_mid =
+                img.insertion + img.u * exp_px + img.v * (h as f64 - exp_py);
+            let err = (actual_mid.x - expected_mid.x).hypot(actual_mid.y - expected_mid.y);
+            assert!(
+                err <= world_step * 4.5,
+                "orientation {idx}: world arc flipped! actual={actual_mid:?} expected={expected_mid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn traced_raster_and_hangul_survive_dxf_and_dwg_2018_round_trip_and_warn_pre_2007() {
+        use document::types::Vector3;
+
+        let mut app = new_app();
+        let i = app.active_tab;
+
+        // 1) Add traced centerline rectangle from a synthetic scanned raster.
+        let (w, h) = (120usize, 100usize);
+        let mut rgba = vec![255u8; w * h * 4];
+        for y in 20..=80 {
+            for d in -2..=2_isize {
+                for x in [20_isize + d, 100_isize + d] {
+                    let off = (y * w + x as usize) * 4;
+                    rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        for x in 20..=100 {
+            for d in -2..=2_isize {
+                for y in [20_isize + d, 80_isize + d] {
+                    let off = (y as usize * w + x) * 4;
+                    rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let img = pdf_import::ImageImport {
+            rgba,
+            width: w as u32,
+            height: h as u32,
+            insertion: Vector3::ZERO,
+            u: Vector3::new(0.1, 0.0, 0.0),
+            v: Vector3::new(0.0, 0.1, 0.0),
+            layer: "PDF_Images".to_string(),
+        };
+        let (traced_entities, _) =
+            traced_raster(&img, ocs_raster_trace::TraceMode::Centerline, true, 1.0).unwrap();
+        assert!(!traced_entities.is_empty());
+
+        // 2) Add Hangul layer + Hangul MText (composed from NFD) + Korean text style.
+        let doc = &mut app.tabs[i].scene.session.document;
+        let mut ko_layer = document::tables::Layer::new("PDF_평면벽체");
+        ko_layer.handle = doc.allocate_handle();
+        let _ = doc.layers.add(ko_layer);
+        let mut ko_style = document::tables::TextStyle::new("PDF Korean");
+        ko_style.handle = doc.allocate_handle();
+        ko_style.font_file = pdf_import::font_file_for_hangul();
+        let _ = doc.text_styles.add(ko_style);
+
+        for entity in traced_entities {
+            app.tabs[i].scene.add_entity(entity);
+        }
+        let mut mt = document::entities::MText::new();
+        mt.value = crate::scene::model::pdf_vector::compose_hangul_nfc(
+            "1\u{110E}\u{1173}\u{11BC} 평면도 - 주출입구",
+        );
+        mt.insertion_point = Vector3::new(5.0, 5.0, 0.0);
+        mt.height = 2.5;
+        mt.style = "PDF Korean".to_string();
+        mt.common.layer = "PDF_평면벽체".to_string();
+        app.tabs[i]
+            .scene
+            .add_entity(EntityType::MText(Box::new(mt)));
+
+        // 3) Pre-2007 format must trigger a Hangul loss warning; 2018 must not.
+        let pre2007_losses = app
+            .conversion_losses_to_confirm(i, "dxf", document::DxfVersion::AC1015)
+            .expect("pre-2007 save with Hangul should warn");
+        assert!(
+            pre2007_losses.iter().any(|m| m.contains("Hangul")),
+            "expected Hangul warning, got {pre2007_losses:?}"
+        );
+        let losses_2018 = app
+            .conversion_losses_to_confirm(i, "dxf", document::DxfVersion::AC1032)
+            .unwrap_or_default();
+        assert!(
+            losses_2018.iter().all(|m| !m.contains("Hangul")),
+            "2018 UTF-8 DXF must not warn about Hangul: {losses_2018:?}"
+        );
+
+        // 4) Round-trip through both DXF 2018 and DWG 2018 with Hangul filename.
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["dxf", "dwg"] {
+            let out = dir.path().join(format!("한글도면_변환.{ext}"));
+            crate::io::save_as_version(
+                &app.tabs[i].scene.session.document,
+                &out,
+                document::DxfVersion::AC1032,
+            )
+            .unwrap_or_else(|e| panic!("save {ext} failed: {e}"));
+            let reopened = crate::io::load_file(&out)
+                .unwrap_or_else(|e| panic!("load {ext} failed: {e}"));
+            assert!(
+                reopened.layers.contains("PDF_평면벽체"),
+                "{ext}: Hangul layer name lost"
+            );
+            let found_text = reopened.model_space_entities().any(|e| {
+                matches!(e, EntityType::MText(m) if m.value == "1층 평면도 - 주출입구")
+            });
+            assert!(found_text, "{ext}: Hangul MText value lost or garbled");
+            let found_poly = reopened
+                .model_space_entities()
+                .any(|e| matches!(e, EntityType::LwPolyline(_) | EntityType::Line(_)));
+            assert!(found_poly, "{ext}: traced vector geometry lost");
+        }
     }
 }

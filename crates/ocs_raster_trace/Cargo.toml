@@ -1,0 +1,10 @@
+[package]
+name = "ocs_raster_trace"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Pure-Rust, WASM-safe raster image to 2D CAD vector tracing (centerline and outline)"
+publish = false
+
+[lints]
+workspace = true

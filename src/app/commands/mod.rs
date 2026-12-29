@@ -201,13 +201,16 @@ mod ole;
 mod mtext_toolbar;
 mod pc_colormap;
 mod pc_extract;
+mod pdf_csv;
 mod pdf_dialogs;
 pub(crate) mod pdf_import;
 mod pdf_password;
 mod pdf_shx_text;
 mod pdf_underlay;
+pub(crate) mod raster_trace;
 pub(crate) mod plotvars;
 mod cloud_georeference;
+mod cloud_align;
 mod cloud_hide;
 mod point_cloud;
 mod refedit;
@@ -1807,6 +1810,9 @@ inventory::submit!(crate::command::CommandRegistration {
         "PDFIMPORTMODE",
         "PDFIMPORTFILTER",
         "PDFIMPORTLAYERS",
+        "PDFIMPORTRASTERMODE",
+        "PDFIMPORTTRACESPLIT",
+        "PDFIMPORTOCR",
         "PDFIMPORTIMAGEPATH",
         "PDFSHXLAYER",
         "PDFSHXBESTFONT",

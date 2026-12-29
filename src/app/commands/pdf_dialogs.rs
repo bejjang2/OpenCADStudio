@@ -1311,6 +1311,9 @@ impl OpenCADStudio {
             | PdfDialogMsg::Text(_)
             | PdfDialogMsg::Raster(_)
             | PdfDialogMsg::EmbedImages(_)
+            | PdfDialogMsg::RasterMode(_)
+            | PdfDialogMsg::SplitWidthLayers(_)
+            | PdfDialogMsg::OcrText(_)
             | PdfDialogMsg::Layers(_)
             | PdfDialogMsg::AsBlock(_)
             | PdfDialogMsg::Join(_)
@@ -1328,7 +1331,16 @@ impl OpenCADStudio {
                         PdfDialogMsg::Fills(v) => s.fills = v,
                         PdfDialogMsg::Text(v) => s.text = v,
                         PdfDialogMsg::Raster(v) => s.raster = v,
-                        PdfDialogMsg::EmbedImages(v) => s.embed_images = v,
+                        PdfDialogMsg::EmbedImages(v) => {
+                            s.set_raster_mode(if v {
+                                pdf_import::RasterMode::EmbedSolids
+                            } else {
+                                pdf_import::RasterMode::Attach
+                            });
+                        }
+                        PdfDialogMsg::RasterMode(m) => s.set_raster_mode(m),
+                        PdfDialogMsg::SplitWidthLayers(v) => s.split_width_layers = v,
+                        PdfDialogMsg::OcrText(v) => s.ocr_text = v,
                         PdfDialogMsg::Layers(v) => s.layers = v,
                         PdfDialogMsg::AsBlock(v) => s.as_block = v,
                         PdfDialogMsg::Join(v) => s.join = v,

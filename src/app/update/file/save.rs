@@ -2658,6 +2658,12 @@ impl OpenCADStudio {
                         .map(|(loss, count)| loss.message(count)),
                 );
                 losses.extend(crate::io::review_note_losses_on_save(doc, ext, version));
+                if version < document::DxfVersion::AC1021 && document_has_hangul(doc) {
+                    losses.push(
+                        "Korean (Hangul) text or layer names may be garbled in versions older than 2007 (R14/2000/2004). Save as 2007 or later (2018 recommended)."
+                            .to_string(),
+                    );
+                }
             }
             if ext == "dxf" {
                 let document = &self.tabs[i].scene.session.document;
@@ -2895,4 +2901,28 @@ fn exported_mesh_handles(scene: &crate::scene::Scene) -> Vec<document::Handle> {
         .collect();
     handles.sort_unstable_by_key(|h| h.value());
     handles
+}
+
+/// Returns true if the document contains any Hangul character in layer names,
+/// text style names, block names, or Text / MText / attribute values.
+fn document_has_hangul(doc: &document::CadDocument) -> bool {
+    let has_ko = |s: &str| s.chars().any(crate::scene::model::pdf_vector::is_hangul);
+    if doc.layers.iter().any(|l| has_ko(&l.name)) {
+        return true;
+    }
+    if doc.text_styles.iter().any(|s| has_ko(&s.name)) {
+        return true;
+    }
+    if doc.block_records.iter().any(|b| has_ko(&b.name)) {
+        return true;
+    }
+    doc.entities().any(|e| match e {
+        document::EntityType::Text(t) => has_ko(&t.value),
+        document::EntityType::MText(m) => has_ko(&m.value),
+        document::EntityType::AttributeDefinition(a) => {
+            has_ko(&a.default_value) || has_ko(&a.tag) || has_ko(&a.prompt)
+        }
+        document::EntityType::AttributeEntity(a) => has_ko(&a.value) || has_ko(&a.tag),
+        _ => false,
+    })
 }

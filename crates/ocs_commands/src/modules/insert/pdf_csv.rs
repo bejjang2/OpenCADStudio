@@ -1,0 +1,1211 @@
+//! CSV review & override table for PDF/raster-to-CAD conversion.
+//!
+//! Lets users export converted entities (`LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE`,
+//! `SPLINE`, `MTEXT`) into an Excel-compatible UTF-8 BOM CSV, inspect or edit
+//! difficult items (such as unmapped Hangul text or imprecise traced shapes),
+//! and re-import the CSV to atomically keep, update, delete, or add entities.
+
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::TAU;
+
+use document::entities::{
+    Arc, AttachmentPoint, Circle, Line, LwPolyline, LwVertex, MText, Spline,
+};
+use document::types::{Color, Handle, LineWeight, Vector2, Vector3};
+use document::{CadDocument, EntityType};
+
+use crate::scene::model::pdf_vector::{compose_hangul_nfc, is_hangul};
+
+/// Column header written to exported review tables (UTF-8 BOM prepended).
+pub const CSV_HEADER: [&str; 21] = [
+    "handle",
+    "action",
+    "entity_type",
+    "layer",
+    "color_rgb",
+    "lineweight",
+    "text",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "center_x",
+    "center_y",
+    "radius",
+    "start_angle_deg",
+    "end_angle_deg",
+    "points",
+    "closed",
+    "rotation_deg",
+    "height",
+    "source_note",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsvAction {
+    Keep,
+    Update,
+    Delete,
+    Add,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsvEntityKind {
+    Line,
+    Arc,
+    Circle,
+    LwPolyline,
+    Spline,
+    MText,
+}
+
+#[derive(Clone, Debug)]
+pub struct CsvRow {
+    pub line_no: usize,
+    pub handle: Option<u64>,
+    pub action: CsvAction,
+    pub entity_type: Option<CsvEntityKind>,
+    pub layer: Option<String>,
+    pub color_rgb: Option<[u8; 3]>,
+    pub lineweight: Option<i16>,
+    pub text: String,
+    pub x1: Option<f64>,
+    pub y1: Option<f64>,
+    pub x2: Option<f64>,
+    pub y2: Option<f64>,
+    pub center_x: Option<f64>,
+    pub center_y: Option<f64>,
+    pub radius: Option<f64>,
+    pub start_angle_deg: Option<f64>,
+    pub end_angle_deg: Option<f64>,
+    /// `[x, y, bulge]` triples (`bulge == 0.0` for straight segments or splines).
+    pub points: Vec<[f64; 3]>,
+    pub closed: bool,
+    pub rotation_deg: Option<f64>,
+    pub height: Option<f64>,
+    pub source_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvError {
+    pub line_no: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for CsvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}: {}", self.line_no, self.message)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CsvApplyReport {
+    pub kept: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub added: usize,
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(field.len() + 2);
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    } else {
+        field.to_string()
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    let rounded = (v * 1_000_000.0).round() / 1_000_000.0;
+    if rounded == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{rounded}")
+    }
+}
+
+fn fmt_color(color: Color) -> String {
+    match color {
+        Color::Rgb { r, g, b } => format!("{r},{g},{b}"),
+        Color::Index(1) => "255,0,0".to_string(),
+        Color::Index(2) => "255,255,0".to_string(),
+        Color::Index(3) => "0,255,0".to_string(),
+        Color::Index(4) => "0,255,255".to_string(),
+        Color::Index(5) => "0,0,255".to_string(),
+        Color::Index(6) => "255,0,255".to_string(),
+        Color::Index(7) => "0,0,0".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn fmt_lineweight(lw: LineWeight) -> String {
+    match lw {
+        LineWeight::Value(v) => v.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn fmt_points(pts: impl Iterator<Item = [f64; 2]>) -> String {
+    pts.map(|[x, y]| format!("{}:{}", fmt_num(x), fmt_num(y)))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn fmt_poly_points(pts: impl Iterator<Item = (f64, f64, f64)>) -> String {
+    pts.map(|(x, y, bulge)| {
+        if bulge.abs() > 1e-9 {
+            format!("{}:{}:{}", fmt_num(x), fmt_num(y), fmt_num(bulge))
+        } else {
+            format!("{}:{}", fmt_num(x), fmt_num(y))
+        }
+    })
+    .collect::<Vec<_>>()
+    .join(";")
+}
+
+/// Export drawing entities (or all supported model-space entities if `handles`
+/// is empty) to an Excel-compatible UTF-8 BOM CSV string.
+pub fn export_entities_csv(
+    doc: &CadDocument,
+    handles: &[Handle],
+    notes: &HashMap<Handle, String>,
+) -> String {
+    export_entities_csv_with_count(doc, handles, notes).0
+}
+
+/// Export drawing entities and also return the exact number of exported rows
+/// (unaffected by multiline `MTEXT` newlines inside quoted fields).
+pub fn export_entities_csv_with_count(
+    doc: &CadDocument,
+    handles: &[Handle],
+    notes: &HashMap<Handle, String>,
+) -> (String, usize) {
+    let mut out = String::new();
+    let mut count = 0usize;
+    // Prepend UTF-8 BOM so Microsoft Excel opens Hangul text cleanly.
+    out.push('\u{FEFF}');
+    out.push_str(&CSV_HEADER.join(","));
+    out.push('\n');
+
+    let mut write_entity = |out: &mut String, e: &EntityType| {
+        let common = e.common();
+        let h_str = format!("{:X}", common.handle.value());
+        let layer = compose_hangul_nfc(&common.layer);
+        let color = fmt_color(common.color);
+        let lw = fmt_lineweight(common.line_weight);
+        let custom_note = notes.get(&common.handle).cloned().unwrap_or_default();
+
+        let (kind, text, x1, y1, x2, y2, cx, cy, r, sa, ea, pts, closed, rot, ht, auto_note) =
+            match e {
+                EntityType::Line(l) => {
+                    let len = (l.end.x - l.start.x).hypot(l.end.y - l.start.y);
+                    let note = if len < 0.05 { "short_segment" } else { "" };
+                    (
+                        "LINE",
+                        String::new(),
+                        fmt_num(l.start.x),
+                        fmt_num(l.start.y),
+                        fmt_num(l.end.x),
+                        fmt_num(l.end.y),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        note,
+                    )
+                }
+                EntityType::Arc(a) => (
+                    "ARC",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    fmt_num(a.center.x),
+                    fmt_num(a.center.y),
+                    fmt_num(a.radius),
+                    fmt_num(a.start_angle.to_degrees()),
+                    fmt_num(a.end_angle.to_degrees()),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "",
+                ),
+                EntityType::Circle(c) => (
+                    "CIRCLE",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    fmt_num(c.center.x),
+                    fmt_num(c.center.y),
+                    fmt_num(c.radius),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "",
+                ),
+                EntityType::LwPolyline(pl) => (
+                    "LWPOLYLINE",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    fmt_poly_points(
+                        pl.vertices
+                            .iter()
+                            .map(|v| (v.location.x, v.location.y, v.bulge)),
+                    ),
+                    if pl.is_closed { "true" } else { "false" }.to_string(),
+                    String::new(),
+                    String::new(),
+                    if pl.vertices.len() > 24 {
+                        "dense_polyline"
+                    } else {
+                        ""
+                    },
+                ),
+                EntityType::Spline(sp) => (
+                    "SPLINE",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    fmt_points(sp.control_points.iter().map(|p| [p.x, p.y])),
+                    if sp.flags.closed { "true" } else { "false" }.to_string(),
+                    String::new(),
+                    String::new(),
+                    "complex_spline",
+                ),
+                EntityType::MText(m) => {
+                    let val = compose_hangul_nfc(&m.value);
+                    let note = if val.chars().any(is_hangul) {
+                        "hangul_text"
+                    } else {
+                        ""
+                    };
+                    (
+                        "MTEXT",
+                        val,
+                        fmt_num(m.insertion_point.x),
+                        fmt_num(m.insertion_point.y),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        fmt_num(m.rotation.to_degrees()),
+                        fmt_num(m.height),
+                        note,
+                    )
+                }
+                EntityType::Text(t) => {
+                    let val = compose_hangul_nfc(&t.value);
+                    let note = if val.chars().any(is_hangul) {
+                        "hangul_text"
+                    } else {
+                        ""
+                    };
+                    (
+                        "MTEXT",
+                        val,
+                        fmt_num(t.insertion_point.x),
+                        fmt_num(t.insertion_point.y),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        fmt_num(t.rotation.to_degrees()),
+                        fmt_num(t.height),
+                        note,
+                    )
+                }
+                _ => return,
+            };
+
+        let note = if custom_note.is_empty() {
+            auto_note.to_string()
+        } else {
+            custom_note
+        };
+        let row = [
+            h_str,
+            "KEEP".to_string(),
+            kind.to_string(),
+            layer,
+            color,
+            lw,
+            text,
+            x1,
+            y1,
+            x2,
+            y2,
+            cx,
+            cy,
+            r,
+            sa,
+            ea,
+            pts,
+            closed,
+            rot,
+            ht,
+            note,
+        ];
+        out.push_str(
+            &row.iter()
+                .map(|s| csv_escape(s))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        out.push('\n');
+        count += 1;
+    };
+
+    if handles.is_empty() {
+        for e in doc.model_space_entities() {
+            write_entity(&mut out, e);
+        }
+    } else {
+        for h in handles {
+            if let Some(e) = doc.get_entity(*h) {
+                write_entity(&mut out, e);
+            }
+        }
+    }
+
+    (out, count)
+}
+
+/// RFC 4180 parser returning `(1-based start line, fields)` for each non-empty record.
+fn split_csv_records(raw: &str) -> Result<Vec<(usize, Vec<String>)>, CsvError> {
+    let text = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let mut records = Vec::new();
+    let mut chars = text.chars().peekable();
+    let mut line_no = 1usize;
+
+    loop {
+        if chars.peek().is_none() {
+            break;
+        }
+        let rec_line = line_no;
+        let mut fields = Vec::new();
+        loop {
+            let mut field = String::new();
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                let mut closed = false;
+                while let Some(ch) = chars.next() {
+                    if ch == '"' {
+                        if chars.peek() == Some(&'"') {
+                            chars.next();
+                            field.push('"');
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        if ch == '\n' {
+                            line_no += 1;
+                        }
+                        field.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err(CsvError {
+                        line_no: rec_line,
+                        message: "unterminated quoted field".to_string(),
+                    });
+                }
+                // Consume delimiter or line end after closing quote.
+                match chars.peek().copied() {
+                    Some(',') => {
+                        chars.next();
+                        fields.push(field);
+                    }
+                    Some('\r') => {
+                        chars.next();
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        line_no += 1;
+                        fields.push(field);
+                        break;
+                    }
+                    Some('\n') => {
+                        chars.next();
+                        line_no += 1;
+                        fields.push(field);
+                        break;
+                    }
+                    None => {
+                        fields.push(field);
+                        break;
+                    }
+                    Some(other) => {
+                        return Err(CsvError {
+                            line_no: rec_line,
+                            message: format!("unexpected character '{other}' after closing quote"),
+                        });
+                    }
+                }
+            } else {
+                let mut ended_record = false;
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        ',' => break,
+                        '\r' => {
+                            if chars.peek() == Some(&'\n') {
+                                chars.next();
+                            }
+                            line_no += 1;
+                            ended_record = true;
+                            break;
+                        }
+                        '\n' => {
+                            line_no += 1;
+                            ended_record = true;
+                            break;
+                        }
+                        _ => field.push(ch),
+                    }
+                }
+                fields.push(field);
+                if ended_record || chars.peek().is_none() {
+                    break;
+                }
+            }
+        }
+
+        if fields.iter().any(|f| !f.trim().is_empty()) {
+            records.push((rec_line, fields));
+        }
+    }
+
+    Ok(records)
+}
+
+fn parse_handle(raw: &str) -> Result<Option<u64>, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("NEW") {
+        return Ok(None);
+    }
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    u64::from_str_radix(hex, 16)
+        .map(Some)
+        .map_err(|_| format!("invalid hex handle '{s}'"))
+}
+
+fn parse_color_rgb(raw: &str) -> Result<Option<[u8; 3]>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = s.split([',', ';', ' ']).filter(|p| !p.is_empty()).collect();
+    if parts.len() != 3 {
+        return Err(format!("color_rgb must be 'r,g,b', got '{s}'"));
+    }
+    let r = parts[0].parse::<u8>().map_err(|_| format!("invalid red in '{s}'"))?;
+    let g = parts[1].parse::<u8>().map_err(|_| format!("invalid green in '{s}'"))?;
+    let b = parts[2].parse::<u8>().map_err(|_| format!("invalid blue in '{s}'"))?;
+    Ok(Some([r, g, b]))
+}
+
+fn parse_points(raw: &str) -> Result<Vec<[f64; 3]>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for pair in s.split(';').filter(|p| !p.trim().is_empty()) {
+        let mut it = pair.split(':');
+        let (Some(xs), Some(ys), bs, None) = (it.next(), it.next(), it.next(), it.next()) else {
+            return Err(format!("point must be 'x:y' or 'x:y:bulge', got '{pair}'"));
+        };
+        let x = xs
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("invalid x in point '{pair}'"))?;
+        let y = ys
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("invalid y in point '{pair}'"))?;
+        let bulge = match bs {
+            Some(b_str) if !b_str.trim().is_empty() => b_str
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("invalid bulge in point '{pair}'"))?,
+            _ => 0.0,
+        };
+        out.push([x, y, bulge]);
+    }
+    Ok(out)
+}
+
+fn parse_opt_f64(raw: &str, col: &str) -> Result<Option<f64>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(Some)
+        .ok_or_else(|| format!("invalid number for {col}: '{s}'"))
+}
+
+/// Parse and validate CSV rows. Supports UTF-8 with or without BOM and
+/// arbitrary column ordering based on header names.
+pub fn parse_csv_rows(raw: &str) -> Result<Vec<CsvRow>, Vec<CsvError>> {
+    let records = match split_csv_records(raw) {
+        Ok(r) => r,
+        Err(e) => return Err(vec![e]),
+    };
+    let Some((_, header)) = records.first() else {
+        return Ok(Vec::new());
+    };
+    let col_idx: HashMap<String, usize> = header
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.trim().to_ascii_lowercase(), i))
+        .collect();
+    if !col_idx.contains_key("action") || !col_idx.contains_key("entity_type") {
+        return Err(vec![CsvError {
+            line_no: 1,
+            message: "CSV header must include 'action' and 'entity_type' columns".to_string(),
+        }]);
+    }
+
+    let get = |fields: &[String], name: &str| -> String {
+        col_idx
+            .get(name)
+            .and_then(|&i| fields.get(i))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    let mut rows = Vec::new();
+    let mut errors = Vec::new();
+    for (line_no, fields) in records.iter().skip(1) {
+        let err = |msg: String| CsvError {
+            line_no: *line_no,
+            message: msg,
+        };
+        let handle = match parse_handle(&get(fields, "handle")) {
+            Ok(h) => h,
+            Err(m) => {
+                errors.push(err(m));
+                continue;
+            }
+        };
+        let action_s = get(fields, "action").trim().to_ascii_uppercase();
+        let action = match action_s.as_str() {
+            "" | "KEEP" => CsvAction::Keep,
+            "UPDATE" | "EDIT" | "REPLACE" => CsvAction::Update,
+            "DELETE" | "REMOVE" => CsvAction::Delete,
+            "ADD" | "NEW" => CsvAction::Add,
+            other => {
+                errors.push(err(format!("unknown action '{other}' (use KEEP/UPDATE/DELETE/ADD)")));
+                continue;
+            }
+        };
+        let kind_s = get(fields, "entity_type").trim().to_ascii_uppercase();
+        let entity_type = match kind_s.as_str() {
+            "" => None,
+            "LINE" => Some(CsvEntityKind::Line),
+            "ARC" => Some(CsvEntityKind::Arc),
+            "CIRCLE" => Some(CsvEntityKind::Circle),
+            "LWPOLYLINE" | "POLYLINE" => Some(CsvEntityKind::LwPolyline),
+            "SPLINE" => Some(CsvEntityKind::Spline),
+            "MTEXT" | "TEXT" => Some(CsvEntityKind::MText),
+            other => {
+                errors.push(err(format!("unsupported entity_type '{other}'")));
+                continue;
+            }
+        };
+
+        let layer = {
+            let l = compose_hangul_nfc(get(fields, "layer").trim());
+            (!l.is_empty()).then_some(l)
+        };
+        let color_rgb = match parse_color_rgb(&get(fields, "color_rgb")) {
+            Ok(c) => c,
+            Err(m) => {
+                errors.push(err(m));
+                continue;
+            }
+        };
+        let lw_s = get(fields, "lineweight").trim().to_string();
+        let lineweight = if lw_s.is_empty() {
+            None
+        } else {
+            match lw_s.parse::<i16>() {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    errors.push(err(format!("invalid lineweight '{lw_s}'")));
+                    continue;
+                }
+            }
+        };
+        let points = match parse_points(&get(fields, "points")) {
+            Ok(p) => p,
+            Err(m) => {
+                errors.push(err(m));
+                continue;
+            }
+        };
+        let closed_s = get(fields, "closed").trim().to_ascii_lowercase();
+        let closed = matches!(closed_s.as_str(), "true" | "1" | "yes" | "y");
+
+        let mut num_err = false;
+        let mut pnum = |col: &str| -> Option<f64> {
+            match parse_opt_f64(&get(fields, col), col) {
+                Ok(v) => v,
+                Err(m) => {
+                    errors.push(err(m));
+                    num_err = true;
+                    None
+                }
+            }
+        };
+        let x1 = pnum("x1");
+        let y1 = pnum("y1");
+        let x2 = pnum("x2");
+        let y2 = pnum("y2");
+        let center_x = pnum("center_x");
+        let center_y = pnum("center_y");
+        let radius = pnum("radius");
+        let start_angle_deg = pnum("start_angle_deg");
+        let end_angle_deg = pnum("end_angle_deg");
+        let rotation_deg = pnum("rotation_deg");
+        let height = pnum("height");
+        if num_err {
+            continue;
+        }
+
+        if matches!(action, CsvAction::Update | CsvAction::Delete) && handle.is_none() {
+            errors.push(err(format!("{action_s} requires an existing handle")));
+            continue;
+        }
+        if matches!(action, CsvAction::Update | CsvAction::Add) && entity_type.is_none() {
+            errors.push(err(format!("{action_s} requires entity_type")));
+            continue;
+        }
+
+        rows.push(CsvRow {
+            line_no: *line_no,
+            handle,
+            action,
+            entity_type,
+            layer,
+            color_rgb,
+            lineweight,
+            text: compose_hangul_nfc(&get(fields, "text")),
+            x1,
+            y1,
+            x2,
+            y2,
+            center_x,
+            center_y,
+            radius,
+            start_angle_deg,
+            end_angle_deg,
+            points,
+            closed,
+            rotation_deg,
+            height,
+            source_note: compose_hangul_nfc(get(fields, "source_note").trim()),
+        });
+    }
+
+    if errors.is_empty() {
+        Ok(rows)
+    } else {
+        Err(errors)
+    }
+}
+
+fn build_entity(row: &CsvRow, default_layer: &str) -> Result<(EntityType, bool), CsvError> {
+    let err = |msg: &str| CsvError {
+        line_no: row.line_no,
+        message: msg.to_string(),
+    };
+    let req = |v: Option<f64>, name: &str| v.ok_or_else(|| err(&format!("missing {name}")));
+    let kind = row
+        .entity_type
+        .ok_or_else(|| err("missing entity_type"))?;
+    let mut needs_hangul_style = false;
+
+    let mut entity = match kind {
+        CsvEntityKind::Line => {
+            let mut l = Line::new();
+            l.start = Vector3::new(req(row.x1, "x1")?, req(row.y1, "y1")?, 0.0);
+            l.end = Vector3::new(req(row.x2, "x2")?, req(row.y2, "y2")?, 0.0);
+            EntityType::Line(l)
+        }
+        CsvEntityKind::Circle => {
+            let mut c = Circle::new();
+            c.center = Vector3::new(req(row.center_x, "center_x")?, req(row.center_y, "center_y")?, 0.0);
+            let r = req(row.radius, "radius")?;
+            if r <= 0.0 {
+                return Err(err("radius must be > 0"));
+            }
+            c.radius = r;
+            EntityType::Circle(c)
+        }
+        CsvEntityKind::Arc => {
+            let mut a = Arc::new();
+            a.center = Vector3::new(req(row.center_x, "center_x")?, req(row.center_y, "center_y")?, 0.0);
+            let r = req(row.radius, "radius")?;
+            if r <= 0.0 {
+                return Err(err("radius must be > 0"));
+            }
+            a.radius = r;
+            a.start_angle = req(row.start_angle_deg, "start_angle_deg")?
+                .to_radians()
+                .rem_euclid(TAU);
+            a.end_angle = req(row.end_angle_deg, "end_angle_deg")?
+                .to_radians()
+                .rem_euclid(TAU);
+            EntityType::Arc(a)
+        }
+        CsvEntityKind::LwPolyline => {
+            if row.points.len() < 2 {
+                return Err(err("LWPOLYLINE requires at least 2 points"));
+            }
+            let mut pl = LwPolyline::new();
+            pl.is_closed = row.closed;
+            for &[x, y, bulge] in &row.points {
+                let mut v = LwVertex::new(Vector2::new(x, y));
+                v.bulge = bulge;
+                pl.add_vertex(v);
+            }
+            EntityType::LwPolyline(pl)
+        }
+        CsvEntityKind::Spline => {
+            if row.points.len() < 2 {
+                return Err(err("SPLINE requires at least 2 control points"));
+            }
+            let mut sp = Spline::new();
+            let n = row.points.len();
+            let degree = (n - 1).min(3);
+            sp.degree = degree as i32;
+            sp.control_points = row
+                .points
+                .iter()
+                .map(|&[x, y, _]| Vector3::new(x, y, 0.0))
+                .collect();
+            // Build a standard clamped uniform knot vector of length n + degree + 1
+            // so both the renderer and DXF/DWG writers accept the spline cleanly.
+            let internal_spans = n - degree;
+            let mut knots = Vec::with_capacity(n + degree + 1);
+            for _ in 0..=degree {
+                knots.push(0.0);
+            }
+            for k in 1..internal_spans {
+                knots.push(k as f64 / internal_spans as f64);
+            }
+            for _ in 0..=degree {
+                knots.push(1.0);
+            }
+            sp.knots = knots;
+            sp.weights = Vec::new();
+            sp.flags.planar = true;
+            sp.flags.closed = row.closed;
+            EntityType::Spline(sp)
+        }
+        CsvEntityKind::MText => {
+            let mut m = MText::new();
+            m.value = compose_hangul_nfc(&row.text);
+            needs_hangul_style = m.value.chars().any(is_hangul);
+            m.insertion_point = Vector3::new(req(row.x1, "x1")?, req(row.y1, "y1")?, 0.0);
+            if let Some(h) = row.height {
+                if h <= 0.0 {
+                    return Err(err("height must be > 0"));
+                }
+                m.height = h;
+            } else {
+                m.height = 2.5;
+            }
+            m.rotation = row.rotation_deg.unwrap_or(0.0).to_radians();
+            m.attachment_point = AttachmentPoint::MiddleLeft;
+            if needs_hangul_style {
+                m.style = "PDF Korean".to_string();
+            }
+            EntityType::MText(Box::new(m))
+        }
+    };
+
+    let common = entity.common_mut();
+    common.layer = row
+        .layer
+        .clone()
+        .unwrap_or_else(|| default_layer.to_string());
+    if let Some([r, g, b]) = row.color_rgb {
+        common.color = Color::Rgb { r, g, b };
+    }
+    if let Some(lw) = row.lineweight {
+        common.line_weight = LineWeight::Value(lw);
+    }
+
+    Ok((entity, needs_hangul_style))
+}
+
+/// A validated CSV operation ready to apply against a `CadDocument` or `Scene`.
+pub enum PlannedCsvOp {
+    Keep,
+    Delete(Handle),
+    /// `(old_handle, replacement_entity, needs_hangul_style)`
+    Update(Handle, EntityType, bool),
+    /// `(new_entity, needs_hangul_style)`
+    Add(EntityType, bool),
+}
+
+/// Validate every CSV row against `doc` without mutating it.
+pub fn plan_csv_ops(
+    doc: &CadDocument,
+    rows: &[CsvRow],
+    default_layer: &str,
+) -> Result<Vec<PlannedCsvOp>, Vec<CsvError>> {
+    let mut ops = Vec::with_capacity(rows.len());
+    let mut seen_mutated = HashSet::new();
+    let mut errors = Vec::new();
+    for row in rows {
+        match row.action {
+            CsvAction::Keep => ops.push(PlannedCsvOp::Keep),
+            CsvAction::Delete => {
+                let h = Handle::new(row.handle.unwrap_or(0));
+                if !seen_mutated.insert(h) {
+                    errors.push(CsvError {
+                        line_no: row.line_no,
+                        message: format!("duplicate UPDATE/DELETE for handle {:X}", h.value()),
+                    });
+                } else if doc.get_entity(h).is_none() {
+                    errors.push(CsvError {
+                        line_no: row.line_no,
+                        message: format!("handle {:X} not found in drawing", h.value()),
+                    });
+                } else {
+                    ops.push(PlannedCsvOp::Delete(h));
+                }
+            }
+            CsvAction::Update => {
+                let h = Handle::new(row.handle.unwrap_or(0));
+                if !seen_mutated.insert(h) {
+                    errors.push(CsvError {
+                        line_no: row.line_no,
+                        message: format!("duplicate UPDATE/DELETE for handle {:X}", h.value()),
+                    });
+                    continue;
+                }
+                if doc.get_entity(h).is_none() {
+                    errors.push(CsvError {
+                        line_no: row.line_no,
+                        message: format!("handle {:X} not found in drawing", h.value()),
+                    });
+                    continue;
+                }
+                match build_entity(row, default_layer) {
+                    Ok((entity, hangul)) => ops.push(PlannedCsvOp::Update(h, entity, hangul)),
+                    Err(e) => errors.push(e),
+                }
+            }
+            CsvAction::Add => match build_entity(row, default_layer) {
+                Ok((entity, hangul)) => ops.push(PlannedCsvOp::Add(entity, hangul)),
+                Err(e) => errors.push(e),
+            },
+        }
+    }
+    if errors.is_empty() {
+        Ok(ops)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Atomically validate and apply parsed CSV override rows to `doc`.
+/// On any validation error, `doc` is left completely untouched.
+pub fn apply_csv_rows(
+    doc: &mut CadDocument,
+    rows: &[CsvRow],
+    default_layer: &str,
+) -> Result<CsvApplyReport, Vec<CsvError>> {
+    let ops = plan_csv_ops(doc, rows, default_layer)?;
+
+    let ensure_layer = |doc: &mut CadDocument, name: &str| {
+        if !doc.layers.contains(name) {
+            let mut layer = document::tables::Layer::new(name);
+            layer.handle = doc.allocate_handle();
+            layer.color = Color::Index(7);
+            let _ = doc.layers.add(layer);
+        }
+    };
+    let ensure_korean_style = |doc: &mut CadDocument| {
+        if !doc.text_styles.contains("PDF Korean") {
+            let mut style = document::tables::TextStyle::new("PDF Korean");
+            style.handle = doc.allocate_handle();
+            style.font_file = crate::modules::insert::pdf_import::font_file_for_hangul();
+            let _ = doc.text_styles.add(style);
+        }
+    };
+
+    let mut report = CsvApplyReport::default();
+    for op in ops {
+        match op {
+            PlannedCsvOp::Keep => report.kept += 1,
+            PlannedCsvOp::Delete(h) => {
+                doc.remove_entity(h);
+                report.deleted += 1;
+            }
+            PlannedCsvOp::Update(old_h, mut entity, hangul) => {
+                ensure_layer(doc, &entity.common().layer.clone());
+                if hangul {
+                    ensure_korean_style(doc);
+                }
+                doc.remove_entity(old_h);
+                entity.common_mut().handle = doc.allocate_handle();
+                let _ = doc.add_entity(entity);
+                report.updated += 1;
+            }
+            PlannedCsvOp::Add(mut entity, hangul) => {
+                ensure_layer(doc, &entity.common().layer.clone());
+                if hangul {
+                    ensure_korean_style(doc);
+                }
+                entity.common_mut().handle = doc.allocate_handle();
+                let _ = doc.add_entity(entity);
+                report.added += 1;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_utf8_bom_csv_and_round_trips_korean_and_geometry() {
+        let mut doc = CadDocument::new();
+        let mut line = Line::new();
+        line.start = Vector3::new(0.0, 0.0, 0.0);
+        line.end = Vector3::new(10.0, 0.0, 0.0);
+        line.common.handle = doc.allocate_handle();
+        line.common.layer = "PDF_평면벽체".to_string();
+        let lh = line.common.handle;
+        let _ = doc.add_entity(EntityType::Line(line));
+
+        let mut mt = MText::new();
+        mt.common.handle = doc.allocate_handle();
+        mt.common.layer = "PDF_Text".to_string();
+        mt.value = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}\n도면 \"A-1\"".to_string();
+        mt.insertion_point = Vector3::new(2.0, 3.0, 0.0);
+        mt.height = 3.5;
+        let _ = doc.add_entity(EntityType::MText(Box::new(mt)));
+
+        let csv = export_entities_csv(&doc, &[], &HashMap::new());
+        assert!(csv.starts_with('\u{FEFF}'), "must emit UTF-8 BOM for Excel");
+        assert!(csv.contains("한글\n도면 \"\"A-1\"\""));
+        assert!(csv.contains("PDF_평면벽체"));
+
+        let parsed = parse_csv_rows(&csv).expect("exported CSV parses cleanly");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].handle, Some(lh.value()));
+        assert_eq!(parsed[1].text, "한글\n도면 \"A-1\"");
+    }
+
+    #[test]
+    fn applies_update_delete_and_add_atomically() {
+        let mut doc = CadDocument::new();
+        let mut pl = LwPolyline::new();
+        pl.common.handle = doc.allocate_handle();
+        pl.add_vertex(LwVertex::new(Vector2::new(0.0, 0.0)));
+        pl.add_vertex(LwVertex::new(Vector2::new(5.0, 0.0)));
+        let h_update = pl.common.handle;
+        let _ = doc.add_entity(EntityType::LwPolyline(pl));
+
+        let mut noise = Line::new();
+        noise.start = Vector3::new(9.0, 9.0, 0.0);
+        noise.end = Vector3::new(9.1, 9.0, 0.0);
+        noise.common.handle = doc.allocate_handle();
+        let h_del = noise.common.handle;
+        let _ = doc.add_entity(EntityType::Line(noise));
+
+        let csv = format!(
+            "\u{FEFF}handle,action,entity_type,layer,color_rgb,lineweight,text,x1,y1,x2,y2,center_x,center_y,radius,start_angle_deg,end_angle_deg,points,closed,rotation_deg,height,source_note\n\
+             {:X},UPDATE,CIRCLE,PDF_기둥,\"255,0,0\",35,,,,,,10,20,5,,,,,,,manual_fix\n\
+             {:X},DELETE,LINE,,,,,,,,,,,,,,,,,,\n\
+             NEW,ADD,MTEXT,PDF_Text,,,\"1\u{110E}\u{1173}\u{11BC} 평면도\",15,25,,,,,,,,,,,4.0,missing_glyph_restored\n",
+            h_update.value(),
+            h_del.value()
+        );
+        let rows = parse_csv_rows(&csv).expect("valid CSV");
+        let report = apply_csv_rows(&mut doc, &rows, "0").expect("apply succeeds");
+        assert_eq!(report, CsvApplyReport { kept: 0, updated: 1, deleted: 1, added: 1 });
+        assert!(doc.get_entity(h_update).is_none());
+        assert!(doc.get_entity(h_del).is_none());
+        assert!(doc.layers.contains("PDF_기둥"));
+        assert!(doc.text_styles.contains("PDF Korean"));
+        let has_circle = doc.entities().any(|e| matches!(e, EntityType::Circle(c) if (c.radius - 5.0).abs() < 1e-6));
+        let has_mtext = doc.entities().any(|e| matches!(e, EntityType::MText(m) if m.value == "1층 평면도"));
+        assert!(has_circle);
+        assert!(has_mtext);
+    }
+
+    #[test]
+    fn invalid_row_reports_line_and_leaves_document_unchanged() {
+        let mut doc = CadDocument::new();
+        let mut line = Line::new();
+        line.start = Vector3::new(0.0, 0.0, 0.0);
+        line.end = Vector3::new(1.0, 0.0, 0.0);
+        line.common.handle = doc.allocate_handle();
+        let lh = line.common.handle;
+        let _ = doc.add_entity(EntityType::Line(line));
+
+        let csv = format!(
+            "handle,action,entity_type,center_x,center_y,radius\n\
+             {:X},DELETE,LINE,,,\n\
+             NEW,ADD,CIRCLE,0,0,-3\n",
+            lh.value()
+        );
+        let rows = parse_csv_rows(&csv).expect("syntax valid");
+        let errs = apply_csv_rows(&mut doc, &rows, "0").expect_err("negative radius fails");
+        assert_eq!(errs[0].line_no, 3);
+        assert!(doc.get_entity(lh).is_some(), "document must stay untouched on error");
+    }
+
+    #[test]
+    fn lwpolyline_bulge_and_spline_knots_round_trip_cleanly() {
+        let mut doc = CadDocument::new();
+        let mut pl = LwPolyline::new();
+        pl.common.handle = doc.allocate_handle();
+        let mut v0 = LwVertex::new(Vector2::new(0.0, 0.0));
+        v0.bulge = 0.5;
+        pl.add_vertex(v0);
+        pl.add_vertex(LwVertex::new(Vector2::new(10.0, 0.0)));
+        let _ = doc.add_entity(EntityType::LwPolyline(pl));
+
+        let csv = export_entities_csv(&doc, &[], &HashMap::new());
+        assert!(csv.contains("0:0:0.5;10:0"), "bulge must be exported: {csv}");
+
+        let extra = format!(
+            "{csv}NEW,ADD,LWPOLYLINE,0,,,,,,,,,,,,,0:0:1;10:0,false,,,arc_poly\n\
+             NEW,ADD,SPLINE,0,,,,,,,,,,,,,0:0;3:6;7:6;10:0,false,,,smooth_curve\n"
+        );
+        let rows = parse_csv_rows(&extra).expect("parses bulge and spline");
+        let report = apply_csv_rows(&mut doc, &rows, "0").expect("apply succeeds");
+        assert_eq!(report.added, 2);
+
+        let arc_poly = doc.entities().find_map(|e| match e {
+            EntityType::LwPolyline(p)
+                if p.vertices.len() == 2 && (p.vertices[0].bulge - 1.0).abs() < 1e-6 =>
+            {
+                Some(p)
+            }
+            _ => None,
+        });
+        assert!(arc_poly.is_some(), "added bulge polyline must keep bulge=1.0");
+
+        let spline = doc.entities().find_map(|e| match e {
+            EntityType::Spline(s) => Some(s),
+            _ => None,
+        });
+        let sp = spline.expect("spline created");
+        assert_eq!(sp.degree, 3);
+        assert_eq!(sp.control_points.len(), 4);
+        assert_eq!(sp.knots, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        assert!(sp.flags.planar);
+    }
+
+    #[test]
+    fn duplicate_handle_and_multiline_export_count_are_validated() {
+        let mut doc = CadDocument::new();
+        let mut mt = MText::new();
+        mt.common.handle = doc.allocate_handle();
+        mt.value = "첫째줄\n둘째줄\n셋째줄".to_string();
+        mt.insertion_point = Vector3::new(0.0, 0.0, 0.0);
+        mt.height = 2.5;
+        let mh = mt.common.handle;
+        let _ = doc.add_entity(EntityType::MText(Box::new(mt)));
+
+        let (csv, count) = export_entities_csv_with_count(&doc, &[], &HashMap::new());
+        assert_eq!(count, 1, "multiline MTEXT must count as 1 exported row");
+        assert!(csv.lines().count() > 2);
+
+        let dup_csv = format!(
+            "handle,action,entity_type,x1,y1,x2,y2\n\
+             {:X},UPDATE,LINE,0,0,5,5\n\
+             {:X},DELETE,LINE,,,,\n",
+            mh.value(),
+            mh.value()
+        );
+        let rows = parse_csv_rows(&dup_csv).expect("parses syntactically");
+        let errs = apply_csv_rows(&mut doc, &rows, "0").expect_err("duplicate handle must fail");
+        assert_eq!(errs[0].line_no, 3);
+        assert!(errs[0].message.contains("duplicate"));
+        assert!(doc.get_entity(mh).is_some(), "doc must stay untouched");
+
+        let arc_csv =
+            "handle,action,entity_type,center_x,center_y,radius,start_angle_deg,end_angle_deg\n\
+             NEW,ADD,ARC,0,0,10,-90,90\n";
+        let arc_rows = parse_csv_rows(arc_csv).expect("arc parses");
+        let report = apply_csv_rows(&mut doc, &arc_rows, "0").expect("arc applies");
+        assert_eq!(report.added, 1);
+        let arc = doc.entities().find_map(|e| match e {
+            EntityType::Arc(a) => Some(a),
+            _ => None,
+        });
+        let arc = arc.expect("arc created");
+        assert!((arc.start_angle - 1.5 * std::f64::consts::PI).abs() < 1e-6);
+        assert!((arc.end_angle - 0.5 * std::f64::consts::PI).abs() < 1e-6);
+    }
+}

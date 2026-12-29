@@ -13,7 +13,7 @@ use iced::{Background, Border, Element, Fill, Length, Theme};
 
 use crate::ui::message::Message;
 use crate::io::xref_model::Pathtype;
-use crate::modules::insert::pdf_import::{ImportLayers, PdfImportSettings};
+use crate::modules::insert::pdf_import::{ImportLayers, PdfImportSettings, RasterMode};
 use crate::t;
 use crate::ui::style::common::muted_style;
 use crate::ui::style::form::{button_style, dialog_button, field_style};
@@ -147,6 +147,9 @@ pub enum PdfDialogMsg {
     Text(bool),
     Raster(bool),
     EmbedImages(bool),
+    RasterMode(RasterMode),
+    SplitWidthLayers(bool),
+    OcrText(bool),
     Layers(ImportLayers),
     AsBlock(bool),
     Join(bool),
@@ -1516,37 +1519,76 @@ fn settings_cards<'a>(
     } else {
         chip(t!("Solid fills").into_owned(), s.fills, Message::Noop)
     };
-    let content = card(
-        t!("PDF data to import").into_owned(),
-        row![
+    let data_chips = row![
+        chip(
+            t!("Vector geometry").into_owned(),
+            s.vector,
+            msg(PdfDialogMsg::Vector(!s.vector))
+        ),
+        fills,
+        chip(
+            t!("TrueType text").into_owned(),
+            s.text,
+            msg(PdfDialogMsg::Text(!s.text))
+        ),
+        chip(
+            t!("Raster images").into_owned(),
+            s.raster,
+            msg(PdfDialogMsg::Raster(!s.raster))
+        ),
+    ]
+    .spacing(6)
+    .wrap()
+    .vertical_spacing(6);
+    let mut content_col = column![data_chips].spacing(6);
+    if s.raster {
+        let mode = s.effective_raster_mode();
+        let raster_modes = row![
             chip(
-                t!("Vector geometry").into_owned(),
-                s.vector,
-                msg(PdfDialogMsg::Vector(!s.vector))
+                t!("Attach PNG").into_owned(),
+                mode == RasterMode::Attach,
+                msg(PdfDialogMsg::RasterMode(RasterMode::Attach))
             ),
-            fills,
-            chip(
-                t!("TrueType text").into_owned(),
-                s.text,
-                msg(PdfDialogMsg::Text(!s.text))
-            ),
-            chip(
-                t!("Raster images").into_owned(),
-                s.raster,
-                msg(PdfDialogMsg::Raster(!s.raster))
-            ),
-        ]
-        .extend(s.raster.then(|| {
             chip(
                 t!("Embed images in DWG").into_owned(),
-                s.embed_images,
-                msg(PdfDialogMsg::EmbedImages(!s.embed_images)),
-            )
-        }))
+                mode == RasterMode::EmbedSolids,
+                msg(PdfDialogMsg::RasterMode(RasterMode::EmbedSolids))
+            ),
+            chip(
+                t!("Trace Centerline").into_owned(),
+                mode == RasterMode::TraceCenterline,
+                msg(PdfDialogMsg::RasterMode(RasterMode::TraceCenterline))
+            ),
+            chip(
+                t!("Trace Outline").into_owned(),
+                mode == RasterMode::TraceOutline,
+                msg(PdfDialogMsg::RasterMode(RasterMode::TraceOutline))
+            ),
+        ]
         .spacing(6)
         .wrap()
-        .vertical_spacing(6),
-    );
+        .vertical_spacing(6);
+        content_col = content_col.push(raster_modes);
+        if matches!(mode, RasterMode::TraceCenterline | RasterMode::TraceOutline) {
+            let trace_opts = row![
+                chip(
+                    t!("Split layers by line width").into_owned(),
+                    s.split_width_layers,
+                    msg(PdfDialogMsg::SplitWidthLayers(!s.split_width_layers))
+                ),
+                chip(
+                    t!("Korean/English OCR (mask text)").into_owned(),
+                    s.ocr_text,
+                    msg(PdfDialogMsg::OcrText(!s.ocr_text))
+                ),
+            ]
+            .spacing(6)
+            .wrap()
+            .vertical_spacing(6);
+            content_col = content_col.push(trace_opts);
+        }
+    }
+    let content = card(t!("PDF data to import").into_owned(), content_col);
     let layers = card(
         t!("Layers").into_owned(),
         segmented(

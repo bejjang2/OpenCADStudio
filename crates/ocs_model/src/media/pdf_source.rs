@@ -311,6 +311,17 @@ pub fn registered_source_bytes(path: &str) -> Option<Arc<Vec<u8>>> {
 /// standard; some producers write little-endian), UTF-8 with its mark, else
 /// PDFDocEncoding read as Latin-1. Trailing NULs some producers append are
 /// dropped.
+fn has_hangul_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7A3
+        )
+    })
+}
+
+/// Decode a PDF text string (UTF-16BE/LE with BOM, UTF-8 with or without BOM,
+/// Korean CP949/EUC-KR when valid Hangul bytes appear, else PDFDocEncoding/Latin-1).
 pub fn text_string(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], le: bool| {
         let units: Vec<u16> = rest
@@ -330,9 +341,26 @@ pub fn text_string(bytes: &[u8]) -> String {
         [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
         [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
         [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
-        _ => bytes.iter().map(|&b| b as char).collect(),
+        _ => decode_pdf_name(bytes),
     };
     text.trim_end_matches(char::from(0)).to_string()
+}
+
+/// Decode a PDF Name/string byte sequence (such as `/BaseFont` or `/OCGs /Name`):
+/// accepts valid UTF-8 first, then Korean CP949/EUC-KR when decoding succeeds
+/// without errors and produces Hangul (avoiding false positives on Western
+/// Latin-1 bytes), and falls back to Latin-1.
+pub fn decode_pdf_name(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    if bytes.iter().any(|&b| b >= 0x80) {
+        let (decoded, _, had_errors) = encoding_rs::EUC_KR.decode(bytes);
+        if !had_errors && has_hangul_char(&decoded) {
+            return decoded.into_owned();
+        }
+    }
+    bytes.iter().map(|&b| b as char).collect()
 }
 
 #[cfg(test)]
@@ -379,5 +407,18 @@ mod tests {
         registry.insert("a", Arc::new(vec![0u8; 30]), usize::MAX);
         assert_eq!(registry.total, 30);
         assert_eq!(registry.order.len(), 1);
+    }
+
+    #[test]
+    fn text_string_and_name_decode_utf8_cp949_and_preserve_latin1() {
+        // UTF-8 without BOM (Korean layer name)
+        assert_eq!(text_string("평면벽체".as_bytes()), "평면벽체");
+        // CP949 / EUC-KR encoded "맑은 고딕" (typical Korean AutoCAD/HWP PDF /BaseFont)
+        let (cp949, _, had_err) = encoding_rs::EUC_KR.encode("맑은 고딕");
+        assert!(!had_err);
+        assert_eq!(decode_pdf_name(&cp949), "맑은 고딕");
+        assert_eq!(text_string(&cp949), "맑은 고딕");
+        // Western Latin-1 "café" must NOT be misdecoded as CP949
+        assert_eq!(text_string(b"caf\xE9"), "café");
     }
 }

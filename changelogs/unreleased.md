@@ -23,11 +23,16 @@
 
 - Every row of the Print All dialog picks the paper its layout prints on and its orientation, also in a drawing without named page setups. The sheet is reduced or enlarged whole, and the row shows the scale: an ISO A1 sheet goes on ISO A3 at 1:2. The choice can be given to every ticked layout at once and saved to the layouts.
 
+## Fitting a point cloud onto placed ones
+
+- `POINTCLOUDALIGN`, or *Align…* on a floating cloud in the Point Cloud Manager, fits a scan onto clouds that are placed already. Two or three picked pairs give the start, and the fit then works on all points. The window says how well the place is known and in which direction the cloud could still slide. Where several places fit about as well, it lists them and chooses none. The drawing changes only with *Accept*, in one undo step (#6017, part 3 of #5841).
+
 ## Fixes for scripts, plots and damaged files
 
 - **STEP import:** tubes and other bodies whose edges lie a little off their faces are no longer dropped. Bodies that cannot be imported are named as an error, a large assembly is read on every processor core, and its big solids are built in the background (#6001).
 - **Opening large references:** a big solid that is built in the background no longer makes the whole drawing build its lines a second time when it arrives (#6002).
 - **Solids at survey coordinates:** moving a solid, and uniting, subtracting or intersecting solids, takes the same time far from the origin as near it. Two plain cylinders took some 20 s to unite, and two partly over each other were refused (#6012).
+- **DXF:** an associative array whose items were replaced by other objects keeps the list of them, in a file from here as in one from AutoCAD (hakanaktt/acadrust#1937).
 - **Dynamic input:** a polar point such as `@1.5<-12` keeps its `<` on keyboards that type it with Shift. `MOVE`, `STRETCH` and `CIRCLE` took it as the temporary Center snap and went to another point without a word (#5997).
 - A drawing written by a script, with its objects on map coordinates and its view left at the origin, opens on its objects instead of an empty screen (#5998).
 - **`--serve`:** plugins are served while no request comes in over stdin, and the new operation `plugin_wait` waits until they have drawn, so the first `plot` after opening a drawing or `OOPS` has their graphics (#5940).

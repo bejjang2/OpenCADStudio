@@ -115,6 +115,79 @@ pub struct PageVectors {
     pub oc_marks: Vec<usize>,
     /// Optional-content sections the page begins in all.
     pub oc_sections: usize,
+    /// Glyphs whose Unicode mapping was missing from the PDF font/CMap.
+    pub unmapped_glyphs: usize,
+}
+
+/// Returns true for Hangul Jamo, compatibility Jamo, and composed syllables.
+#[inline]
+pub fn is_hangul(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7A3
+    )
+}
+
+/// Compose decomposed Hangul Jamo (NFD, e.g. from macOS PDF generators) into
+/// precomposed syllables (NFC) using Unicode §3.12 arithmetic.
+pub fn compose_hangul_nfc(input: &str) -> String {
+    const S_BASE: u32 = 0xAC00;
+    const L_BASE: u32 = 0x1100;
+    const V_BASE: u32 = 0x1161;
+    const T_BASE: u32 = 0x11A7;
+    const L_COUNT: u32 = 19;
+    const V_COUNT: u32 = 21;
+    const T_COUNT: u32 = 28;
+    const N_COUNT: u32 = V_COUNT * T_COUNT;
+    const S_COUNT: u32 = L_COUNT * N_COUNT;
+
+    if !input.chars().any(|c| (0x1100..=0x11FF).contains(&(c as u32))) {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        let cp = c as u32;
+        // L + V (+ optional T) -> precomposed Hangul syllable.
+        if (L_BASE..L_BASE + L_COUNT).contains(&cp) {
+            if let Some(&next) = chars.peek() {
+                let vp = next as u32;
+                if (V_BASE..V_BASE + V_COUNT).contains(&vp) {
+                    chars.next();
+                    let l_idx = cp - L_BASE;
+                    let v_idx = vp - V_BASE;
+                    let mut s_cp = S_BASE + (l_idx * V_COUNT + v_idx) * T_COUNT;
+                    if let Some(&tail) = chars.peek() {
+                        let tp = tail as u32;
+                        if (T_BASE + 1..T_BASE + T_COUNT).contains(&tp) {
+                            chars.next();
+                            s_cp += tp - T_BASE;
+                        }
+                    }
+                    if let Some(ch) = char::from_u32(s_cp) {
+                        out.push(ch);
+                        continue;
+                    }
+                }
+            }
+        }
+        // Already-composed LV syllable + trailing T -> LVT syllable.
+        if (S_BASE..S_BASE + S_COUNT).contains(&cp) && (cp - S_BASE) % T_COUNT == 0 {
+            if let Some(&tail) = chars.peek() {
+                let tp = tail as u32;
+                if (T_BASE + 1..T_BASE + T_COUNT).contains(&tp) {
+                    chars.next();
+                    if let Some(ch) = char::from_u32(cp + (tp - T_BASE)) {
+                        out.push(ch);
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// One drawn item: an index into `paths`, `texts` or `images`.
@@ -276,7 +349,8 @@ pub fn page_content_by_layer(
         }
     }
     let mut groups = groups.into_iter();
-    let base = groups.next().unwrap_or_default();
+    let mut base = groups.next().unwrap_or_default();
+    base.unmapped_glyphs = shown.unmapped_glyphs;
     let mut out: Vec<(Option<String>, PageVectors)> = visible
         .iter()
         .map(|n| Some((*n).clone()))
@@ -470,7 +544,7 @@ fn read_page_with(path: &str, page: &str, images: bool) -> Option<PageVectors> {
             let name = dict
                 .as_ref()
                 .and_then(|dict| dict.get::<Name>(b"BaseFont"))
-                .map(|name| String::from_utf8_lossy(&name).into_owned())
+                .map(|name| compose_hangul_nfc(&crate::media::pdf_source::decode_pdf_name(&name)))
                 .unwrap_or_default();
             let name = name
                 .split_once('+')
@@ -503,6 +577,7 @@ fn read_page_with(path: &str, page: &str, images: bool) -> Option<PageVectors> {
         order: device.order,
         oc_marks: device.oc_marks,
         oc_sections: device.oc_sections,
+        unmapped_glyphs: device.unmapped_glyphs,
     })
 }
 
@@ -1091,6 +1166,7 @@ struct Collector {
     collecting_tile_images: bool,
     pattern_cells: usize,
     pattern_pixels: u64,
+    unmapped_glyphs: usize,
 }
 
 const MAX_PATTERN_CELLS: usize = 512;
@@ -1098,7 +1174,8 @@ const MAX_PATTERN_PIXELS: u64 = 16_000_000;
 
 impl Collector {
     fn finish_text(&mut self) {
-        if let Some(text) = self.current.take() {
+        if let Some(mut text) = self.current.take() {
+            text.text.text = compose_hangul_nfc(&text.text.text);
             if !text.text.text.trim().is_empty() {
                 self.order.push(Drawn::Text(self.texts.len()));
                 self.oc_marks.push(text.oc);
@@ -1555,13 +1632,14 @@ impl Collector {
         let adv_vec = full * Point::new(advance, 0.0) - origin;
         let run_dir = full * Point::new(1000.0, 0.0) - origin;
         let rotation = run_dir.y.atan2(run_dir.x);
-        let text = outline
-            .as_unicode()
-            .map(|s| match s {
-                hayro::hayro_interpret::hayro_cmap::BfString::Char(c) => c.to_string(),
-                hayro::hayro_interpret::hayro_cmap::BfString::String(s) => s,
-            })
-            .unwrap_or_default();
+        let text = match outline.as_unicode() {
+            Some(hayro::hayro_interpret::hayro_cmap::BfString::Char(c)) => c.to_string(),
+            Some(hayro::hayro_interpret::hayro_cmap::BfString::String(s)) => s,
+            None => {
+                self.unmapped_glyphs += 1;
+                String::new()
+            }
+        };
         let key = font_key(outline);
         if !self.font_order.contains(&key) {
             self.font_order.push(key);
@@ -1602,7 +1680,12 @@ impl Collector {
             });
         }
         if let Some(run) = self.current.as_mut() {
-            if gap.is_some_and(|g| g >= 0.15) && !run.text.text.ends_with(' ') {
+            // Hangul runs often have slightly looser tracking than Latin; avoid
+            // inserting spurious spaces between syllables like "도 면 번 호".
+            let both_hangul = run.text.text.chars().last().is_some_and(is_hangul)
+                && text.chars().next().is_some_and(is_hangul);
+            let space_gap = if both_hangul { 0.35 } else { 0.15 };
+            if gap.is_some_and(|g| g >= space_gap) && !run.text.text.ends_with(' ') {
                 run.text.text.push(' ');
             }
             run.text.text.push_str(&text);
@@ -2781,5 +2864,18 @@ mod tests {
             form_starts <= MAX_FORM_EXPANSIONS,
             "form expansions exceeded cap: {form_starts}"
         );
+    }
+
+    #[test]
+    fn hangul_nfd_composes_to_nfc() {
+        // NFD: ㅎ ㅏ ㄴ ㄱ ㅡ ㄹ
+        let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}";
+        assert_eq!(compose_hangul_nfc(nfd), "한글");
+        // Mixed Latin + NFD + already-composed NFC
+        let mixed = "1\u{110E}\u{1173}\u{11BC} 평면도 (A-1)";
+        assert_eq!(compose_hangul_nfc(mixed), "1층 평면도 (A-1)");
+        assert!(is_hangul('가'));
+        assert!(is_hangul('\u{1100}'));
+        assert!(!is_hangul('A'));
     }
 }

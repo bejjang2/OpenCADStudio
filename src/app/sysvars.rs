@@ -2073,7 +2073,14 @@ pub(crate) const COMMAND_VARS: &[CommandVar] = &[
         run: setvar_celweight,
     },
     CommandVar {
-        names: &["PDFIMPORTMODE", "PDFIMPORTFILTER", "PDFIMPORTLAYERS"],
+        names: &[
+            "PDFIMPORTMODE",
+            "PDFIMPORTFILTER",
+            "PDFIMPORTLAYERS",
+            "PDFIMPORTRASTERMODE",
+            "PDFIMPORTTRACESPLIT",
+            "PDFIMPORTOCR",
+        ],
         run: setvar_pdfimportmode,
     },
     CommandVar {
@@ -2571,12 +2578,15 @@ fn setvar_pdfimportmode(
     cmd: &str,
 ) -> Option<Task<Message>> {
     use crate::modules::insert::pdf_import::{
-        import_settings, set_import_settings, ImportLayers,
+        import_settings, set_import_settings, ImportLayers, RasterMode,
     };
     let mut settings = import_settings();
     let (current, max) = match name.as_str() {
         "PDFIMPORTMODE" => (settings.mode(), 31),
         "PDFIMPORTFILTER" => (settings.filter(), 15),
+        "PDFIMPORTRASTERMODE" => (settings.effective_raster_mode().as_i16(), 3),
+        "PDFIMPORTTRACESPLIT" => (i16::from(settings.split_width_layers), 1),
+        "PDFIMPORTOCR" => (i16::from(settings.ocr_text), 1),
         _ => (settings.layers_value(), 2),
     };
     if let Some(value) = &value {
@@ -2585,6 +2595,13 @@ fn setvar_pdfimportmode(
                 match name.as_str() {
                     "PDFIMPORTMODE" => settings.set_mode(v),
                     "PDFIMPORTFILTER" => settings.set_filter(v),
+                    "PDFIMPORTRASTERMODE" => {
+                        if let Some(mode) = RasterMode::from_i16(v) {
+                            settings.set_raster_mode(mode);
+                        }
+                    }
+                    "PDFIMPORTTRACESPLIT" => settings.split_width_layers = v != 0,
+                    "PDFIMPORTOCR" => settings.ocr_text = v != 0,
                     _ => {
                         settings.layers = [
                             ImportLayers::Pdf,

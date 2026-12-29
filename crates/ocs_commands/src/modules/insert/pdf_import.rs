@@ -46,6 +46,41 @@ pub enum ImportLayers {
     Current,
 }
 
+/// How imported PDF raster images are handled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RasterMode {
+    /// Save PNG files and attach them as IMAGE entities (default).
+    #[default]
+    Attach,
+    /// Convert flat-color raster regions into colored SOLID entities.
+    EmbedSolids,
+    /// Trace 2D scanned CAD line drawings into centerline entities.
+    TraceCenterline,
+    /// Trace logos and filled shapes into closed outline polylines.
+    TraceOutline,
+}
+
+impl RasterMode {
+    pub fn as_i16(self) -> i16 {
+        match self {
+            RasterMode::Attach => 0,
+            RasterMode::EmbedSolids => 1,
+            RasterMode::TraceCenterline => 2,
+            RasterMode::TraceOutline => 3,
+        }
+    }
+
+    pub fn from_i16(v: i16) -> Option<Self> {
+        match v {
+            0 => Some(RasterMode::Attach),
+            1 => Some(RasterMode::EmbedSolids),
+            2 => Some(RasterMode::TraceCenterline),
+            3 => Some(RasterMode::TraceOutline),
+            _ => None,
+        }
+    }
+}
+
 /// The PDF Import Settings, kept for the session. The options below the
 /// data section are PDFIMPORTMODE's bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +90,7 @@ pub struct PdfImportSettings {
     pub text: bool,
     pub raster: bool,
     pub embed_images: bool,
+    pub raster_mode: RasterMode,
     pub layers: ImportLayers,
     pub as_block: bool,
     pub join: bool,
@@ -71,6 +107,7 @@ impl Default for PdfImportSettings {
             text: true,
             raster: false,
             embed_images: false,
+            raster_mode: RasterMode::Attach,
             layers: ImportLayers::Pdf,
             as_block: false,
             join: true,
@@ -82,6 +119,22 @@ impl Default for PdfImportSettings {
 }
 
 impl PdfImportSettings {
+    /// Returns the active raster handling mode, honoring legacy
+    /// `embed_images: true` when `raster_mode` is still at its default.
+    pub fn effective_raster_mode(&self) -> RasterMode {
+        if self.raster_mode == RasterMode::Attach && self.embed_images {
+            RasterMode::EmbedSolids
+        } else {
+            self.raster_mode
+        }
+    }
+
+    /// Sets `raster_mode` and keeps legacy `embed_images` synchronized.
+    pub fn set_raster_mode(&mut self, mode: RasterMode) {
+        self.raster_mode = mode;
+        self.embed_images = mode == RasterMode::EmbedSolids;
+    }
+
     /// PDFIMPORTMODE: 1 import as block, 2 apply lineweights, 4 join
     /// segments, 8 fills as hatches, 16 infer linetypes (default 6).
     pub fn mode(&self) -> i16 {
@@ -759,6 +812,8 @@ pub struct ImportResult {
     pub images: Vec<ImageImport>,
     /// Some line uses the dash linetype.
     pub dashed: bool,
+    /// Glyphs whose Unicode mapping was missing from the PDF font/CMap.
+    pub unmapped_glyphs: usize,
 }
 
 /// A PDF colour as an index colour when it is one of the basic seven,
@@ -801,21 +856,130 @@ fn lineweight_of(width_pt: f64) -> LineWeight {
 }
 
 /// The font file of a PDF font's text style: the installed face of the
-/// family of exactly its name, or of the family the system substitutes for
-/// it (Helvetica: Arial, Times: Times New Roman, Courier: Courier New),
-/// else Arial.
-fn font_file_for(font: &str) -> String {
+/// family of exactly its name, a known Latin/Korean PostScript alias, or
+/// (when `has_hangul` is true) an installed Korean fallback / `fonts/korean.ttf`
+/// instead of Arial so Hangul never turns into tofu boxes.
+fn font_file_for_script(font: &str, has_hangul: bool) -> String {
     use crate::scene::text::sysfont::face_file;
-    const SUBSTITUTES: [(&str, &str); 3] = [
+    const SUBSTITUTES: [(&str, &str); 28] = [
         ("Helvetica", "Arial"),
         ("Times", "Times New Roman"),
         ("Courier", "Courier New"),
+        ("MalgunGothic", "Malgun Gothic"),
+        ("MalgunGothicRegular", "Malgun Gothic"),
+        ("MalgunGothicBold", "Malgun Gothic"),
+        ("맑은 고딕", "Malgun Gothic"),
+        ("맑은고딕", "Malgun Gothic"),
+        ("NanumGothic", "NanumGothic"),
+        ("나눔고딕", "NanumGothic"),
+        ("나눔바른고딕", "NanumBarunGothic"),
+        ("NanumMyeongjo", "NanumMyeongjo"),
+        ("나눔명조", "NanumMyeongjo"),
+        ("NotoSansCJKkr", "Noto Sans CJK KR"),
+        ("NotoSansKR", "Noto Sans KR"),
+        ("본고딕", "Noto Sans CJK KR"),
+        ("AppleSDGothicNeo", "Apple SD Gothic Neo"),
+        ("Batang", "Batang"),
+        ("BatangChe", "Batang"),
+        ("바탕", "Batang"),
+        ("바탕체", "Batang"),
+        ("Gulim", "Gulim"),
+        ("GulimChe", "Gulim"),
+        ("굴림", "Gulim"),
+        ("굴림체", "Gulim"),
+        ("Dotum", "Dotum"),
+        ("DotumChe", "Dotum"),
+        ("돋움", "Dotum"),
     ];
+    let normalized = normalize_pdf_font_name(font);
     let family = SUBSTITUTES
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(font))
-        .map_or(font, |(_, to)| *to);
-    face_file(family, false, false).unwrap_or_else(|| "arial.ttf".to_string())
+        .find(|(name, _)| {
+            name.eq_ignore_ascii_case(font) || name.eq_ignore_ascii_case(&normalized)
+        })
+        .map_or(normalized.as_str(), |(_, to)| *to);
+    if let Some(file) = face_file(family, false, false).or_else(|| face_file(font, false, false)) {
+        return file;
+    }
+    if has_hangul || is_korean_font_name(font) || is_korean_font_name(&normalized) {
+        const KOREAN_FALLBACKS: [&str; 9] = [
+            "Malgun Gothic",
+            "Noto Sans CJK KR",
+            "Noto Sans KR",
+            "NanumGothic",
+            "UnDotum",
+            "Apple SD Gothic Neo",
+            "Gulim",
+            "Dotum",
+            "Batang",
+        ];
+        for cand in KOREAN_FALLBACKS {
+            if let Some(file) = face_file(cand, false, false) {
+                return file;
+            }
+        }
+        return "fonts/korean.ttf".to_string();
+    }
+    "arial.ttf".to_string()
+}
+
+/// Strip common PostScript CMap and weight/style suffixes (e.g.
+/// `MalgunGothic-Bold`, `NotoSansCJKkr-Regular`, `HYGothic-KSCms-UHC-H`,
+/// `Gulim,Bold`) so font alias lookup succeeds on real-world Korean PDFs.
+fn normalize_pdf_font_name(font: &str) -> String {
+    let mut s = crate::scene::model::pdf_vector::compose_hangul_nfc(font.trim());
+    if let Some((head, _)) = s.split_once(',') {
+        s = head.trim().to_string();
+    }
+    const SUFFIXES: [&str; 14] = [
+        "-KSCms-UHC-H",
+        "-KSCms-UHC-V",
+        "-UniKS-UTF16-H",
+        "-UniKS-UTF16-V",
+        "-Identity-H",
+        "-Identity-V",
+        "-Regular",
+        "-BoldItalic",
+        "-BoldOblique",
+        "-Bold",
+        "-Medium",
+        "-Light",
+        "-Italic",
+        "-Oblique",
+    ];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for suf in SUFFIXES {
+            if s.len() > suf.len()
+                && s.as_bytes()[s.len() - suf.len()..].eq_ignore_ascii_case(suf.as_bytes())
+            {
+                s.truncate(s.len() - suf.len());
+                changed = true;
+                break;
+            }
+        }
+    }
+    s
+}
+
+fn is_korean_font_name(font: &str) -> bool {
+    if font.chars().any(crate::scene::model::pdf_vector::is_hangul) {
+        return true;
+    }
+    let lower = font.to_ascii_lowercase();
+    [
+        "malgun", "nanum", "batang", "gulim", "dotum", "gungsuh", "korean", "cjkkr", "cjk kr",
+        "notosanskr", "sdgothic", "hygothic", "hymyeongjo", "undotum", "spoqa", "pretendard",
+        "kscms", "uniks",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Resolve the best available Hangul-capable font file for PDF/CSV imported text.
+pub fn font_file_for_hangul() -> String {
+    font_file_for_script("Text", true)
 }
 
 /// The height of the capital A over the em in the installed font of the
@@ -887,7 +1051,10 @@ impl LayerNaming {
         };
         match (self.settings.layers, pdf_layer) {
             (ImportLayers::Current, _) => self.current.clone(),
-            (ImportLayers::Pdf, Some(name)) => format!("{}{name}", self.prefix),
+            (ImportLayers::Pdf, Some(name)) => {
+                let nfc = crate::scene::model::pdf_vector::compose_hangul_nfc(name);
+                format!("{}{nfc}", self.prefix)
+            }
             _ => format!("{}{}", self.prefix, object(kind)),
         }
     }
@@ -1683,6 +1850,7 @@ pub fn convert(
 
     for (pdf_layer, page) in content {
         let pdf_layer = pdf_layer.as_deref();
+        result.unmapped_glyphs += page.unmapped_glyphs;
         if settings.vector {
             for path in &page.paths {
                 if !path_in_area(path, area_local.as_deref()) {
@@ -1797,10 +1965,18 @@ pub fn convert(
 
         if settings.text {
             for text in &page.texts {
-                let style = format!("PDF {}", text.font);
-                // Arial stands in for a font no installed family answers
-                // to; once a style of its name maps to Arial, its runs are
-                // 0.72 of their size.
+                let normalized =
+                    crate::scene::model::pdf_vector::compose_hangul_nfc(&text.text);
+                let has_hangul = normalized
+                    .chars()
+                    .any(crate::scene::model::pdf_vector::is_hangul);
+                let style = if has_hangul && text.font.eq_ignore_ascii_case("Text") {
+                    "PDF Korean".to_string()
+                } else {
+                    format!("PDF {}", text.font)
+                };
+                // Arial stands in for a Latin font no installed family answers
+                // to; Korean runs keep a Hangul-capable fallback instead.
                 let arial_style =
                     result
                         .text_styles
@@ -1812,6 +1988,7 @@ pub fn convert(
                         });
                 let ratio = match capital_a_height(&text.font) {
                     Some(ratio) => ratio,
+                    None if has_hangul => 0.72,
                     None if arial_style => 0.72,
                     None => capital_a_height("Arial").unwrap_or(0.72),
                 };
@@ -1823,10 +2000,19 @@ pub fn convert(
                 if !in_area(probe) && !in_area(text.origin) {
                     continue;
                 }
-                if !result.text_styles.iter().any(|(name, _)| *name == style) {
-                    result
-                        .text_styles
-                        .push((style.clone(), font_file_for(&text.font)));
+                let resolved_file = font_file_for_script(&text.font, has_hangul);
+                if let Some((_, existing_file)) = result
+                    .text_styles
+                    .iter_mut()
+                    .find(|(name, _)| *name == style)
+                {
+                    // Upgrade an earlier Latin-only Arial placeholder if a later
+                    // run in the same PDF font contains Hangul.
+                    if has_hangul && existing_file.eq_ignore_ascii_case("arial.ttf") {
+                        *existing_file = resolved_file;
+                    }
+                } else {
+                    result.text_styles.push((style.clone(), resolved_file));
                 }
                 let (dx, dy) = (-text.rotation.sin(), text.rotation.cos());
                 let mid = [
@@ -1834,7 +2020,7 @@ pub fn convert(
                     text.origin[1] + dy * cap / 2.0,
                 ];
                 let mut mtext = MText::new();
-                mtext.value = text.text.trim_end().to_string();
+                mtext.value = normalized.trim_end().to_string();
                 mtext.insertion_point = world3(mid);
                 mtext.height = cap * scale;
                 mtext.rectangle_width = 0.0;

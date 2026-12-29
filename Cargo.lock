@@ -61,6 +61,7 @@ dependencies = [
  "ocs_model",
  "ocs_plugin_api",
  "ocs_prefs",
+ "ocs_raster_trace",
  "ocs_render",
  "ocs_save",
  "ocs_session",
@@ -4962,6 +4963,7 @@ dependencies = [
  "ocs_io",
  "ocs_model",
  "ocs_plugin_api",
+ "ocs_raster_trace",
  "ocs_render",
  "ocs_save",
  "ocs_session",
@@ -5200,6 +5202,10 @@ dependencies = [
  "tempfile",
  "web-sys",
 ]
+
+[[package]]
+name = "ocs_raster_trace"
+version = "0.1.0"
 
 [[package]]
 name = "ocs_render"

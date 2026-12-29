@@ -42,6 +42,7 @@ members = [
     "crates/ocs_tin",
     "crates/ocs_corridor",
     "crates/ocs_cloud_align",
+    "crates/ocs_raster_trace",
 ]
 
 # Clippy warns at an `unsafe` block that has no `// SAFETY:` comment, the
@@ -54,6 +55,7 @@ winresource = "0.1"
 
 [dependencies]
 ocs_base = { path = "crates/ocs_base" }
+ocs_raster_trace = { path = "crates/ocs_raster_trace" }
 ocs_model = { path = "crates/ocs_model" }
 ocs_io = { path = "crates/ocs_io" }
 ocs_render = { path = "crates/ocs_render" }

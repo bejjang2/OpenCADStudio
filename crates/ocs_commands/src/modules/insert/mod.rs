@@ -25,6 +25,7 @@ pub mod pc_hide;
 pub mod pc_stylize;
 pub mod pdf_attach;
 pub mod pdf_clip;
+pub mod pdf_csv;
 pub mod pdf_import;
 pub mod pdf_shx_text;
 pub mod picker;

@@ -201,6 +201,7 @@ mod ole;
 mod mtext_toolbar;
 mod pc_colormap;
 mod pc_extract;
+mod pdf_csv;
 mod pdf_dialogs;
 pub(crate) mod pdf_import;
 mod pdf_password;
@@ -1808,6 +1809,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "PDFIMPORTMODE",
         "PDFIMPORTFILTER",
         "PDFIMPORTLAYERS",
+        "PDFIMPORTRASTERMODE",
         "PDFIMPORTIMAGEPATH",
         "PDFSHXLAYER",
         "PDFSHXBESTFONT",

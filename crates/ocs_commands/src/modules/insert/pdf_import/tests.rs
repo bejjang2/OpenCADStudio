@@ -1421,3 +1421,57 @@ fn a_file_import_is_placed_at_its_point_scale_and_rotation() {
     assert_eq!((u.x_scale, u.y_scale), (2.5, 2.5));
     assert_eq!(u.rotation, 0.5);
 }
+
+#[test]
+fn raster_mode_round_trips_and_honors_legacy_embed_images() {
+    assert_eq!(RasterMode::from_i16(0), Some(RasterMode::Attach));
+    assert_eq!(RasterMode::from_i16(1), Some(RasterMode::EmbedSolids));
+    assert_eq!(RasterMode::from_i16(2), Some(RasterMode::TraceCenterline));
+    assert_eq!(RasterMode::from_i16(3), Some(RasterMode::TraceOutline));
+    assert_eq!(RasterMode::from_i16(4), None);
+
+    let legacy = PdfImportSettings {
+        embed_images: true,
+        ..Default::default()
+    };
+    assert_eq!(legacy.effective_raster_mode(), RasterMode::EmbedSolids);
+
+    let mut s = PdfImportSettings::default();
+    s.set_raster_mode(RasterMode::TraceCenterline);
+    assert_eq!(s.effective_raster_mode(), RasterMode::TraceCenterline);
+    assert!(!s.embed_images);
+}
+
+#[test]
+fn hangul_pdf_text_normalizes_nfc_uses_korean_font_and_propagates_unmapped_glyphs() {
+    let mut t = text("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF} 평면도", [1.0, 2.0], 0.0);
+    t.font = "NonExistentKoreanFont".to_string();
+    let content = PageVectors {
+        texts: vec![t],
+        unmapped_glyphs: 3,
+        ..PageVectors::default()
+    };
+    let u = underlay([0.0, 0.0], 1.0, 0.0);
+    let result = convert(
+        &[(Some("평면벽체".to_string()), content)],
+        &u,
+        &ImportArea::All,
+        &naming(PdfImportSettings::default()),
+    );
+    assert_eq!(result.unmapped_glyphs, 3);
+    let [EntityType::MText(m)] = result.entities.as_slice() else {
+        panic!("expected single MText, got {:?}", result.entities);
+    };
+    assert_eq!(m.value, "한글 평면도");
+    let style_file = result
+        .text_styles
+        .iter()
+        .find(|(name, _)| *name == m.style)
+        .map(|(_, f)| f.as_str())
+        .expect("style created");
+    assert!(
+        !style_file.eq_ignore_ascii_case("arial.ttf"),
+        "Korean text must not fall back to arial.ttf, got {style_file}"
+    );
+}
+

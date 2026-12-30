@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>__TITLE__ — PDF→CAD CSV &amp; 2D 뷰어</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #111c32;
+      --panel: #16233d;
+      --border: #263554;
+      --fg: #e5edf9;
+      --muted: #93a4c3;
+      --primary: #3b82f6;
+      --primary-fg: #ffffff;
+      --link: #60a5fa;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+    }
+    html[data-theme="light"] {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --panel: #f1f5f9;
+      --border: #cbd5e1;
+      --fg: #0f172a;
+      --muted: #475569;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --link: #1d4ed8;
+      --ok: #047857;
+      --warn: #b45309;
+      --err: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", "Noto Sans CJK KR", sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .card-flush { background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .between { justify-content: space-between; }
+    h1 { margin: 0; font-size: 17px; font-weight: 600; }
+    h2 { margin: 0; font-size: 13px; font-weight: 600; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .ok { color: var(--ok); }
+    .warn { color: var(--warn); }
+    .err { color: var(--err); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .btn {
+      appearance: none; border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+      border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    }
+    .btn:hover { opacity: 0.86; }
+    .btn:disabled { opacity: 0.4; cursor: default; }
+    .btn-primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 600; }
+    .btn-link { border: none; background: transparent; color: var(--link); padding: 0; font-size: 12px; cursor: pointer; }
+    .btn-link:hover { text-decoration: underline; }
+    input[type="search"], select {
+      border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+      border-radius: 8px; padding: 6px 10px; font-size: 12px; outline: none;
+    }
+    input[type="search"]:focus, select:focus { border-color: var(--primary); }
+    input[type="search"] { flex: 1; min-width: 180px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; margin-top: 10px; }
+    .kpi { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+    .kpi .k { font-size: 11px; color: var(--muted); }
+    .kpi .v { font-size: 15px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .tabs { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); overflow-x: auto; gap: 8px; }
+    .tab-group { display: flex; gap: 4px; white-space: nowrap; }
+    .tab-btn {
+      appearance: none; background: transparent; border: none; border-bottom: 2px solid transparent;
+      color: var(--muted); padding: 8px 12px; font-size: 13px; font-weight: 500; cursor: pointer;
+    }
+    .tab-btn.active { color: var(--fg); border-bottom-color: var(--primary); }
+    .scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
+    thead { background: var(--panel); color: var(--muted); border-bottom: 1px solid var(--border); }
+    th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    tbody tr:hover { background: var(--panel); }
+    .right { text-align: right; }
+    .nowrap { white-space: nowrap; }
+    .badge { display: inline-block; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); font-size: 11px; margin-right: 3px; }
+    .canvas-box { position: relative; background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+    canvas { display: block; width: 100%; height: 580px; touch-action: none; }
+    .hint {
+      position: absolute; right: 10px; bottom: 10px; padding: 4px 8px; font-size: 11px;
+      background: var(--card); border: 1px solid var(--border); border-radius: 6px; color: var(--muted); pointer-events: none;
+    }
+    .loading {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: rgba(15, 23, 42, 0.72); color: #fff; font-size: 13px;
+    }
+    .hidden { display: none !important; }
+    .warn-box { border: 1px solid var(--warn); background: var(--panel); border-radius: 10px; padding: 8px 12px; font-size: 12px; }
+    .note-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+    .layer-chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="card">
+      <div class="row between">
+        <div style="min-width:0">
+          <h1 id="doc-title">__TITLE__</h1>
+          <div id="doc-subtitle" class="muted" style="margin-top:2px"></div>
+        </div>
+        <div class="row">
+          <button id="theme-btn" class="btn" title="밝음/어두움 전환">테마 전환</button>
+          <button id="dl-mtext" class="btn btn-primary">전체 문자 CSV 다운로드</button>
+          <label class="btn" style="margin:0">
+            원본 CSV 열기
+            <input id="file-input" type="file" accept=".csv,text/csv" class="hidden" />
+          </label>
+        </div>
+      </div>
+      <div id="kpis" class="kpis"></div>
+    </header>
+
+    <div id="warnings-box" class="warn-box hidden"></div>
+
+    <div class="tabs">
+      <div class="tab-group">
+        <button data-tab="overview" class="tab-btn active">페이지별 요약</button>
+        <button data-tab="canvas" class="tab-btn">2D 도면 뷰어</button>
+        <button data-tab="mtext" class="tab-btn">전체 문자 (MTEXT)</button>
+        <button data-tab="custom" id="tab-custom-btn" class="tab-btn hidden">불러온 CSV</button>
+      </div>
+      <div id="status-badge" class="muted mono nowrap"></div>
+    </div>
+
+    <!-- OVERVIEW -->
+    <section id="view-overview" class="wrap" style="padding:0">
+      <div class="card-flush">
+        <div class="row between" style="padding:10px 14px; border-bottom:1px solid var(--border)">
+          <h2>페이지별 DXF · DWG · CSV 변환 통계</h2>
+          <span id="integrity-badge" class="muted"></span>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>페이지</th>
+                <th>열기</th>
+                <th class="right">CSV 행</th>
+                <th class="right">DXF 수</th>
+                <th class="right">미지원</th>
+                <th class="right">MTEXT</th>
+                <th class="right">한글</th>
+                <th class="right">SOLID</th>
+                <th class="right">HATCH</th>
+                <th class="right">LWPOLY</th>
+                <th class="right">LINE/SPLINE</th>
+                <th class="right">원·호·타원</th>
+                <th>문자 검사</th>
+              </tr>
+            </thead>
+            <tbody id="summary-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="note-grid">
+        <div class="card">
+          <h2>오프라인 단독 HTML 뷰어</h2>
+          <p class="muted" style="margin:6px 0 0">
+            외부 CDN·인터넷 연결 없이 단독 실행되며, 공통 도형 중복 제거 + 브라우저 내장 gzip 압축 해제로 모든 페이지를 2D 캔버스와 문자 검색 테이블에 담았습니다.
+          </p>
+        </div>
+        <div class="card">
+          <h2>산출물 구성</h2>
+          <div id="outputs-list" class="muted mono" style="margin-top:6px; word-break:break-all"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2D CANVAS -->
+    <section id="view-canvas" class="hidden" style="display:flex; flex-direction:column; gap:10px">
+      <div class="card" style="display:flex; flex-direction:column; gap:8px">
+        <div class="row between">
+          <div id="cv-page-tabs" class="row"></div>
+          <div class="row">
+            <button id="cv-prev-p" class="btn">◀ 이전</button>
+            <button id="cv-next-p" class="btn">다음 ▶</button>
+            <button id="cv-fit" class="btn">전체 맞춤</button>
+            <button id="cv-in" class="btn">+</button>
+            <button id="cv-out" class="btn">−</button>
+          </div>
+        </div>
+        <div class="row between" style="padding-top:6px; border-top:1px solid var(--border)">
+          <span id="cv-page-stats" class="muted mono">로딩 중…</span>
+          <div class="row">
+            <label class="layer-chk"><input type="checkbox" id="chk-text" checked />문자</label>
+            <label class="layer-chk"><input type="checkbox" id="chk-poly" checked />선·폴리·스플라인</label>
+            <label class="layer-chk"><input type="checkbox" id="chk-solid" checked />SOLID</label>
+            <label class="layer-chk"><input type="checkbox" id="chk-hatch" checked />HATCH</label>
+            <label class="layer-chk"><input type="checkbox" id="chk-circle" checked />원·호·타원</label>
+          </div>
+        </div>
+      </div>
+      <div class="canvas-box">
+        <canvas id="cad-canvas"></canvas>
+        <div id="cv-loading" class="loading hidden">도면 데이터 압축 해제 중…</div>
+        <div class="hint">드래그: 이동 · 휠: 확대/축소 · 클릭: 문자/도형 선택</div>
+      </div>
+      <div id="cv-inspect" class="card muted">
+        &quot;전체 문자&quot; 탭에서 &quot;도면 보기&quot;를 누르거나 도면 위 문자를 클릭하면 상세 정보가 표시됩니다.
+      </div>
+    </section>
+
+    <!-- MTEXT TABLE -->
+    <section id="view-mtext" class="hidden" style="display:flex; flex-direction:column; gap:10px">
+      <div class="card row">
+        <input id="mt-search" type="search" placeholder="검색: 텍스트, 핸들(0x...), 레이어, 좌표…" />
+        <select id="mt-page"></select>
+        <select id="mt-filter">
+          <option value="all">모든 문자</option>
+          <option value="hangul">한글 포함만</option>
+          <option value="escaped">엑셀 보호(')만</option>
+        </select>
+      </div>
+      <div class="card-flush">
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>페이지</th>
+                <th>handle</th>
+                <th>layer</th>
+                <th>text</th>
+                <th class="right">x1</th>
+                <th class="right">y1</th>
+                <th class="right">높이</th>
+                <th>태그</th>
+                <th>동작</th>
+              </tr>
+            </thead>
+            <tbody id="mt-body"></tbody>
+          </table>
+        </div>
+        <div class="row between" style="padding:8px 12px; border-top:1px solid var(--border)">
+          <span id="mt-info" class="muted mono"></span>
+          <div class="row">
+            <button id="mt-prev" class="btn">이전</button>
+            <button id="mt-next" class="btn">다음</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CUSTOM CSV -->
+    <section id="view-custom" class="hidden" style="display:flex; flex-direction:column; gap:10px">
+      <div class="card row">
+        <input id="cu-search" type="search" placeholder="불러온 CSV 검색…" />
+        <select id="cu-type"></select>
+        <span id="cu-info" class="muted mono"></span>
+      </div>
+      <div class="card-flush">
+        <div class="scroll">
+          <table>
+            <thead id="cu-head"></thead>
+            <tbody id="cu-body"></tbody>
+          </table>
+        </div>
+        <div class="row between" style="padding:8px 12px; border-top:1px solid var(--border)">
+          <span id="cu-page-info" class="muted mono"></span>
+          <div class="row">
+            <button id="cu-prev" class="btn">이전</button>
+            <button id="cu-next" class="btn">다음</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script id="meta-json" type="application/json">__META_JSON__</script>
+  <script id="mtext-json" type="application/json">__MTEXT_JSON__</script>
+  <script id="geom-gz-b64" type="text/plain">__GEOM_GZ_B64__</script>
+  <script>
+    const META = JSON.parse(document.getElementById('meta-json').textContent);
+    const MTEXT = JSON.parse(document.getElementById('mtext-json').textContent);
+    const GEOM_B64 = document.getElementById('geom-gz-b64').textContent.trim();
+    const PAGES = META.pages || [];
+
+    const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const fmt = n => Number(n || 0).toLocaleString('ko-KR');
+    const cvVar = (n, f) => getComputedStyle(document.documentElement).getPropertyValue(n).trim() || f;
+
+    // Theme (auto from OS preference, toggleable)
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+      document.documentElement.setAttribute('data-theme', 'light');
+    }
+    document.getElementById('theme-btn').onclick = () => {
+      const cur = document.documentElement.getAttribute('data-theme');
+      document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light');
+      if (activeTab === 'canvas') drawCanvas();
+    };
+
+    document.getElementById('doc-subtitle').textContent =
+      `원본: ${META.input_file} · 스케일: ${META.scale} · 버전: ${META.version} · 래스터: ${META.raster_mode}`;
+
+    if (META.warnings && META.warnings.length) {
+      const wb = document.getElementById('warnings-box');
+      wb.classList.remove('hidden');
+      wb.innerHTML = '<strong>안내 / 경고:</strong> ' + META.warnings.map(esc).join(' · ');
+    }
+
+    const totCsv = PAGES.reduce((a, p) => a + p.csv_rows, 0);
+    const totDxf = PAGES.reduce((a, p) => a + p.dxf_entities, 0);
+    const totKo = PAGES.reduce((a, p) => a + p.hangul_rows, 0);
+    const totJamo = PAGES.reduce((a, p) => a + p.nfd_jamo, 0);
+    const totRepl = PAGES.reduce((a, p) => a + p.replacement_chars, 0);
+    const totSolid = PAGES.reduce((a, p) => a + p.solids, 0);
+    const totHatch = PAGES.reduce((a, p) => a + p.hatches, 0);
+
+    document.getElementById('kpis').innerHTML = [
+      ['페이지 수', `${PAGES.length}p`],
+      ['CSV 행 합계', fmt(totCsv)],
+      ['DXF 엔티티 합계', fmt(totDxf)],
+      ['문자 / 한글(NFC)', `${fmt(MTEXT.length)} / ${fmt(totKo)}`],
+      ['SOLID / HATCH', `${fmt(totSolid)} / ${fmt(totHatch)}`],
+      ['미지원 (ELLIPSE 등)', fmt(Math.max(0, totDxf - totCsv))],
+    ].map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+
+    const intBadge = document.getElementById('integrity-badge');
+    if (totJamo === 0 && totRepl === 0) {
+      intBadge.className = 'ok';
+      intBadge.textContent = 'UTF-8 BOM · 분리 자모 0 · 깨짐 0';
+    } else {
+      intBadge.className = 'warn';
+      intBadge.textContent = `분리 자모 ${totJamo} · 깨짐 ${totRepl}`;
+    }
+
+    document.getElementById('outputs-list').innerHTML = (META.outputs || []).map(esc).join('<br />') || '—';
+
+    document.getElementById('summary-body').innerHTML = PAGES.map(p => {
+      const diff = p.dxf_entities - p.csv_rows;
+      const okText = (p.nfd_jamo === 0 && p.replacement_chars === 0) ? '<span class="ok">정상</span>' : `<span class="warn">자모 ${p.nfd_jamo}/깨짐 ${p.replacement_chars}</span>`;
+      return `<tr>
+        <td class="nowrap"><strong>p${p.page}</strong></td>
+        <td class="nowrap">
+          <button class="btn-link" onclick="openCanvasPage(${p.page})">2D 보기</button>
+          <span class="muted"> · </span>
+          <button class="btn-link" onclick="jumpToPage(${p.page})">문자</button>
+        </td>
+        <td class="right mono">${fmt(p.csv_rows)}</td>
+        <td class="right mono">${fmt(p.dxf_entities)}</td>
+        <td class="right mono ${diff ? 'warn' : 'muted'}">${diff}</td>
+        <td class="right mono">${fmt(p.mtext)}</td>
+        <td class="right mono ok">${fmt(p.hangul_rows)}</td>
+        <td class="right mono">${fmt(p.solids)}</td>
+        <td class="right mono">${fmt(p.hatches)}</td>
+        <td class="right mono">${fmt(p.lwpolylines)}</td>
+        <td class="right mono">${fmt(p.lines + p.splines)}</td>
+        <td class="right mono">${fmt(p.circles + p.arcs + p.ellipses)}</td>
+        <td class="nowrap">${okText}</td>
+      </tr>`;
+    }).join('');
+
+    // Download MTEXT CSV
+    document.getElementById('dl-mtext').onclick = () => {
+      const csvEsc = v => {
+        let s = String(v ?? '');
+        if (typeof v === 'string' && /^[=+\-@\t\r']/.test(s)) s = "'" + s;
+        return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+      };
+      const header = ['page','handle','layer','text','x1','y1','height','rotation_deg','source_note'];
+      const lines = [header.join(','), ...MTEXT.map(r => r.map(csvEsc).join(','))];
+      const blob = new Blob(['\uFEFF' + lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = (META.stem || 'drawing') + '_mtext.csv';
+      document.body.appendChild(a); a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 100);
+    };
+
+    // Populate page selectors
+    const mtPageSel = document.getElementById('mt-page');
+    mtPageSel.innerHTML = `<option value="all">전체 페이지 (${PAGES.length}p)</option>` +
+      PAGES.map(p => `<option value="${p.page}">p${p.page} (${fmt(p.mtext)}자)</option>`).join('');
+
+    const MTEXT_BY_PAGE = {};
+    PAGES.forEach(p => MTEXT_BY_PAGE[p.page] = []);
+    for (const r of MTEXT) (MTEXT_BY_PAGE[r[0]] ||= []).push(r);
+
+    // Lazy gzip decompression
+    let GEOM_PROMISE = null;
+    let GEOM_DATA = null;
+    function loadGeom() {
+      if (GEOM_DATA) return Promise.resolve(GEOM_DATA);
+      if (!GEOM_PROMISE) {
+        const el = document.getElementById('cv-loading');
+        el.classList.remove('hidden');
+        GEOM_PROMISE = (async () => {
+          const bin = atob(GEOM_B64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const ds = new DecompressionStream('gzip');
+          const text = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).text();
+          GEOM_DATA = JSON.parse(text);
+          el.classList.add('hidden');
+          return GEOM_DATA;
+        })().catch(err => {
+          el.textContent = '압축 해제 실패: ' + err.message;
+          throw err;
+        });
+      }
+      return GEOM_PROMISE;
+    }
+
+    // Tabs
+    let activeTab = 'overview';
+    let currentIdx = 0;
+    let highlightTarget = null;
+    function setTab(name) {
+      activeTab = name;
+      ['overview', 'canvas', 'mtext', 'custom'].forEach(t => {
+        document.getElementById('view-' + t).classList.toggle('hidden', t !== name);
+      });
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+      if (name === 'canvas' && PAGES.length) {
+        resizeCanvas();
+        loadGeom().then(() => { updateCanvasPageUI(); if (!cam.init) fitCanvas(); else drawCanvas(); });
+      }
+      if (name === 'overview') document.getElementById('status-badge').textContent = `${PAGES.length}개 페이지 변환 완료`;
+      if (name === 'mtext') applyMtFilter();
+    }
+    document.querySelectorAll('.tab-btn').forEach(b => b.onclick = () => setTab(b.dataset.tab));
+
+    window.jumpToPage = p => { mtPageSel.value = String(p); setTab('mtext'); applyMtFilter(); };
+    window.openCanvasPage = p => {
+      const idx = PAGES.findIndex(x => x.page === p);
+      if (idx < 0) return;
+      currentIdx = idx; highlightTarget = null;
+      setTab('canvas');
+      loadGeom().then(() => { updateCanvasPageUI(); fitCanvas(); });
+    };
+
+    const pageTabsEl = document.getElementById('cv-page-tabs');
+    pageTabsEl.innerHTML = PAGES.map((p, idx) =>
+      `<button data-idx="${idx}" class="btn mono">p${p.page}</button>`
+    ).join('');
+    pageTabsEl.querySelectorAll('button').forEach(b => b.onclick = () => {
+      const p = PAGES[Number(b.dataset.idx)];
+      window.openCanvasPage(p.page);
+    });
+    document.getElementById('cv-prev-p').onclick = () => { if (currentIdx > 0) window.openCanvasPage(PAGES[currentIdx - 1].page); };
+    document.getElementById('cv-next-p').onclick = () => { if (currentIdx < PAGES.length - 1) window.openCanvasPage(PAGES[currentIdx + 1].page); };
+
+    function updateCanvasPageUI() {
+      const s = PAGES[currentIdx];
+      if (!s) return;
+      pageTabsEl.querySelectorAll('button').forEach(b => {
+        const on = Number(b.dataset.idx) === currentIdx;
+        b.className = on ? 'btn btn-primary mono' : 'btn mono';
+      });
+      document.getElementById('cv-prev-p').disabled = currentIdx <= 0;
+      document.getElementById('cv-next-p').disabled = currentIdx >= PAGES.length - 1;
+      document.getElementById('cv-page-stats').textContent =
+        `p${s.page}: LWPOLY ${fmt(s.lwpolylines)} · LINE ${fmt(s.lines)} · SPLINE ${fmt(s.splines)} · SOLID ${fmt(s.solids)} · HATCH ${fmt(s.hatches)} · 원·호·타원 ${fmt(s.circles + s.arcs + s.ellipses)} · MTEXT ${fmt(s.mtext)}`;
+      document.getElementById('status-badge').textContent = `2D 뷰어 · p${s.page} (${currentIdx + 1}/${PAGES.length})`;
+    }
+
+    // MTEXT table
+    let mtFiltered = MTEXT, mtPage = 1;
+    const MT_SIZE = 100;
+    function applyMtFilter() {
+      const q = document.getElementById('mt-search').value.trim().toLowerCase();
+      const fp = mtPageSel.value;
+      const ff = document.getElementById('mt-filter').value;
+      mtFiltered = MTEXT.filter(r => {
+        if (fp !== 'all' && String(r[0]) !== fp) return false;
+        if (ff === 'hangul' && !String(r[8]).includes('hangul_text')) return false;
+        if (ff === 'escaped' && !String(r[3]).startsWith("'")) return false;
+        if (q && !`p${r[0]} ${r[1]} ${r[2]} ${r[3]} ${r[4]} ${r[5]} ${r[8]}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      mtPage = 1; renderMt();
+    }
+    function renderMt() {
+      const tot = mtFiltered.length;
+      const pages = Math.max(1, Math.ceil(tot / MT_SIZE));
+      if (mtPage > pages) mtPage = pages;
+      const start = (mtPage - 1) * MT_SIZE;
+      const slice = mtFiltered.slice(start, start + MT_SIZE);
+      document.getElementById('status-badge').textContent = `${fmt(tot)} / ${fmt(MTEXT.length)}행`;
+      document.getElementById('mt-info').textContent = tot ? `${start + 1}–${Math.min(start + MT_SIZE, tot)} / ${fmt(tot)}행 (${mtPage}/${pages})` : '일치 없음';
+      document.getElementById('mt-prev').disabled = mtPage <= 1;
+      document.getElementById('mt-next').disabled = mtPage >= pages;
+      document.getElementById('mt-body').innerHTML = slice.map(r => `<tr>
+        <td class="mono muted nowrap">p${r[0]}</td>
+        <td class="mono nowrap" style="color:var(--link)">${esc(r[1])}</td>
+        <td class="muted nowrap">${esc(r[2])}</td>
+        <td style="min-width:160px; word-break:break-all">${esc(r[3])}</td>
+        <td class="right mono muted nowrap">${Number(r[4]).toFixed(2)}</td>
+        <td class="right mono muted nowrap">${Number(r[5]).toFixed(2)}</td>
+        <td class="right mono muted nowrap">${Number(r[6]).toFixed(2)}</td>
+        <td class="nowrap">${r[8] ? `<span class="badge">${esc(r[8])}</span>` : ''}${String(r[3]).startsWith("'") ? '<span class="badge" style="color:var(--link)">엑셀보호</span>' : ''}</td>
+        <td class="nowrap"><button class="btn-link" onclick='locateEntity(${r[0]}, ${JSON.stringify(r[1])})'>도면 보기</button></td>
+      </tr>`).join('');
+    }
+    window.locateEntity = (page, handle) => {
+      const rec = (MTEXT_BY_PAGE[page] || []).find(r => r[1] === handle);
+      const idx = PAGES.findIndex(x => x.page === page);
+      if (!rec || idx < 0) return;
+      currentIdx = idx; highlightTarget = rec;
+      setTab('canvas');
+      loadGeom().then(() => {
+        updateCanvasPageUI();
+        const span = Math.max(PAGES[idx].bbox[2] - PAGES[idx].bbox[0], 40);
+        cam.x = rec[4]; cam.y = rec[5];
+        cam.scale = Math.max(4, Math.min(20, 420 / (span * 0.15)));
+        cam.init = true;
+        document.getElementById('cv-inspect').innerHTML =
+          `<span class="mono"><strong>p${rec[0]}</strong> · <span style="color:var(--link)">${esc(rec[1])}</span></span> · <strong>${esc(rec[3])}</strong> · (${rec[4]}, ${rec[5]}) mm`;
+        drawCanvas();
+      });
+    };
+    document.getElementById('mt-search').oninput = applyMtFilter;
+    mtPageSel.onchange = applyMtFilter;
+    document.getElementById('mt-filter').onchange = applyMtFilter;
+    document.getElementById('mt-prev').onclick = () => { if (mtPage > 1) { mtPage--; renderMt(); } };
+    document.getElementById('mt-next').onclick = () => { mtPage++; renderMt(); };
+
+    // Canvas renderer
+    const canvas = document.getElementById('cad-canvas');
+    const ctx = canvas.getContext('2d');
+    const cam = { x: 0, y: 0, scale: 1, init: false };
+
+    function resizeCanvas() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      canvas.width = Math.round(rect.width * dpr);
+      canvas.height = Math.round(rect.height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    const w2s = (wx, wy) => {
+      const r = canvas.getBoundingClientRect();
+      return [r.width / 2 + (wx - cam.x) * cam.scale, r.height / 2 - (wy - cam.y) * cam.scale];
+    };
+    const s2w = (sx, sy) => {
+      const r = canvas.getBoundingClientRect();
+      return [cam.x + (sx - r.width / 2) / cam.scale, cam.y - (sy - r.height / 2) / cam.scale];
+    };
+    function fitCanvas() {
+      const r = canvas.getBoundingClientRect();
+      const s = PAGES[currentIdx];
+      if (!s || r.width <= 0) return;
+      const bb = s.bbox || [0, 0, 420, 297];
+      const bw = Math.max(bb[2] - bb[0], 10);
+      const bh = Math.max(bb[3] - bb[1], 10);
+      cam.x = (bb[0] + bb[2]) / 2;
+      cam.y = (bb[1] + bb[3]) / 2;
+      cam.scale = Math.min(r.width / (bw * 1.06), r.height / (bh * 1.06));
+      cam.init = true;
+      drawCanvas();
+    }
+    function drawCanvas() {
+      if (!GEOM_DATA || !PAGES[currentIdx]) return;
+      const r = canvas.getBoundingClientRect();
+      if (r.width <= 0) return;
+      const pageNo = PAGES[currentIdx].page;
+      const pool = GEOM_DATA.pool;
+      const pg = GEOM_DATA.pages[String(pageNo)];
+      if (!pg) return;
+
+      const bg = cvVar('--bg', '#0f172a');
+      const fg = cvVar('--fg', '#e5edf9');
+      const muted = cvVar('--muted', '#93a4c3');
+      const primary = cvVar('--primary', '#3b82f6');
+      ctx.fillStyle = bg; ctx.fillRect(0, 0, r.width, r.height);
+
+      if (document.getElementById('chk-solid').checked && pg.s.length) {
+        ctx.fillStyle = fg; ctx.globalAlpha = 0.55;
+        ctx.beginPath();
+        for (const id of pg.s) {
+          const pts = pool[id]; if (!pts || pts.length < 6) continue;
+          const [x0, y0] = w2s(pts[0], pts[1]); ctx.moveTo(x0, y0);
+          for (let i = 2; i < pts.length; i += 2) { const [xi, yi] = w2s(pts[i], pts[i + 1]); ctx.lineTo(xi, yi); }
+          ctx.closePath();
+        }
+        ctx.fill(); ctx.globalAlpha = 1;
+      }
+      if (document.getElementById('chk-hatch').checked && pg.h.length) {
+        ctx.fillStyle = muted; ctx.globalAlpha = 0.45;
+        ctx.beginPath();
+        for (const id of pg.h) {
+          const pts = pool[id]; if (!pts || pts.length < 6) continue;
+          const [x0, y0] = w2s(pts[0], pts[1]); ctx.moveTo(x0, y0);
+          for (let i = 2; i < pts.length; i += 2) { const [xi, yi] = w2s(pts[i], pts[i + 1]); ctx.lineTo(xi, yi); }
+          ctx.closePath();
+        }
+        ctx.fill(); ctx.globalAlpha = 1;
+      }
+      if (document.getElementById('chk-poly').checked) {
+        ctx.strokeStyle = fg; ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        for (const id of pg.p) {
+          const pts = pool[id]; if (!pts || pts.length < 4) continue;
+          const [x0, y0] = w2s(pts[0], pts[1]); ctx.moveTo(x0, y0);
+          for (let i = 2; i < pts.length; i += 2) { const [xi, yi] = w2s(pts[i], pts[i + 1]); ctx.lineTo(xi, yi); }
+        }
+        ctx.stroke();
+        if (pg.l && pg.l.length) {
+          ctx.beginPath();
+          for (const [x1, y1, x2, y2] of pg.l) {
+            const [sx1, sy1] = w2s(x1, y1); const [sx2, sy2] = w2s(x2, y2);
+            ctx.moveTo(sx1, sy1); ctx.lineTo(sx2, sy2);
+          }
+          ctx.stroke();
+        }
+      }
+      if (document.getElementById('chk-circle').checked) {
+        ctx.strokeStyle = fg; ctx.lineWidth = 0.9;
+        for (const [cx, cy, rad] of pg.c) {
+          const [sx, sy] = w2s(cx, cy);
+          ctx.beginPath(); ctx.arc(sx, sy, Math.max(0.8, rad * cam.scale), 0, Math.PI * 2); ctx.stroke();
+        }
+        for (const [cx, cy, rad, sa, ea] of pg.a) {
+          const [sx, sy] = w2s(cx, cy);
+          ctx.beginPath(); ctx.arc(sx, sy, Math.max(0.8, rad * cam.scale), -ea * Math.PI / 180, -sa * Math.PI / 180); ctx.stroke();
+        }
+        for (const [cx, cy, mx, my, ratio, sp, ep] of pg.e) {
+          const maj = Math.hypot(mx, my);
+          const min = maj * ratio;
+          const rot = Math.atan2(my, mx);
+          const [sx, sy] = w2s(cx, cy);
+          ctx.beginPath();
+          ctx.ellipse(sx, sy, Math.max(0.8, maj * cam.scale), Math.max(0.8, min * cam.scale), -rot, -ep, -sp);
+          ctx.stroke();
+        }
+      }
+      if (document.getElementById('chk-text').checked) {
+        const list = MTEXT_BY_PAGE[pageNo] || [];
+        for (const t of list) {
+          const [sx, sy] = w2s(t[4], t[5]);
+          if (sx < -400 || sx > r.width + 400 || sy < -60 || sy > r.height + 60) continue;
+          const pxH = Math.max(3, (t[6] || 1.8) * cam.scale);
+          const isHl = highlightTarget && highlightTarget[0] === pageNo && highlightTarget[1] === t[1];
+          ctx.fillStyle = isHl ? primary : fg;
+          if (isHl) {
+            ctx.strokeStyle = primary; ctx.lineWidth = 2;
+            ctx.strokeRect(sx - 4, sy - pxH, Math.max(30, t[3].length * pxH * 0.72) + 8, pxH * 2);
+          }
+          if (pxH < 3.5) ctx.fillRect(sx, sy - 0.75, 8, 1.5);
+          else {
+            ctx.save(); ctx.translate(sx, sy);
+            if (t[7]) ctx.rotate(-t[7] * Math.PI / 180);
+            ctx.font = `${pxH}px sans-serif`; ctx.textBaseline = 'middle';
+            ctx.fillText(t[3], 0, 0);
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    let drag = false, moved = false, lx = 0, ly = 0;
+    canvas.addEventListener('pointerdown', e => { drag = true; moved = false; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); });
+    canvas.addEventListener('pointermove', e => {
+      if (!drag) return;
+      const dx = e.clientX - lx, dy = e.clientY - ly;
+      if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+      cam.x -= dx / cam.scale; cam.y += dy / cam.scale;
+      lx = e.clientX; ly = e.clientY; drawCanvas();
+    });
+    canvas.addEventListener('pointerup', e => {
+      if (!drag) return;
+      drag = false;
+      if (!moved && PAGES[currentIdx]) {
+        const rect = canvas.getBoundingClientRect();
+        const [wx, wy] = s2w(e.clientX - rect.left, e.clientY - rect.top);
+        const pageNo = PAGES[currentIdx].page;
+        const list = MTEXT_BY_PAGE[pageNo] || [];
+        let best = null, bestD = 12 / cam.scale;
+        for (const t of list) {
+          const h = t[6] || 2.0;
+          const w = Math.max(h, t[3].length * h * 0.65);
+          if (wx >= t[4] - bestD && wx <= t[4] + w + bestD && Math.abs(wy - t[5]) <= h + bestD) {
+            const d = Math.hypot(wx - t[4], wy - t[5]);
+            if (!best || d < bestD) { best = t; bestD = d; }
+          }
+        }
+        if (best) {
+          highlightTarget = best;
+          document.getElementById('cv-inspect').innerHTML =
+            `<span class="mono"><strong>p${best[0]}</strong> · <span style="color:var(--link)">${esc(best[1])}</span></span> · <strong>${esc(best[3])}</strong> · (${best[4]}, ${best[5]}) mm`;
+          drawCanvas();
+        }
+      }
+    });
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+      const [wx0, wy0] = s2w(sx, sy);
+      cam.scale = Math.max(0.1, Math.min(120, cam.scale * (e.deltaY < 0 ? 1.25 : 0.8)));
+      const [wx1, wy1] = s2w(sx, sy);
+      cam.x += wx0 - wx1; cam.y += wy0 - wy1; drawCanvas();
+    }, { passive: false });
+    document.getElementById('cv-fit').onclick = fitCanvas;
+    document.getElementById('cv-in').onclick = () => { cam.scale = Math.min(120, cam.scale * 1.35); drawCanvas(); };
+    document.getElementById('cv-out').onclick = () => { cam.scale = Math.max(0.1, cam.scale / 1.35); drawCanvas(); };
+    ['chk-text','chk-poly','chk-solid','chk-hatch','chk-circle'].forEach(id => document.getElementById(id).onchange = drawCanvas);
+
+    // Custom CSV loader
+    let cuHeaders = [], cuRows = [], cuFiltered = [], cuPage = 1;
+    function parseCsv(text) {
+      const rows = []; let row = [], field = '', q = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (q) { if (ch === '"') { if (text[i+1] === '"') { field += '"'; i++; } else q = false; } else field += ch; }
+        else if (ch === '"') q = true;
+        else if (ch === ',') { row.push(field); field = ''; }
+        else if (ch === '\r') {}
+        else if (ch === '\n') { row.push(field); field = ''; if (row.length > 1 || row[0] !== '') rows.push(row); row = []; }
+        else field += ch;
+      }
+      if (field !== '' || row.length > 0) { row.push(field); rows.push(row); }
+      return rows;
+    }
+    document.getElementById('file-input').onchange = async (e) => {
+      const file = e.target.files?.[0]; if (!file) return;
+      const text = (await file.text()).replace(/^\uFEFF/, '');
+      const parsed = parseCsv(text);
+      cuHeaders = parsed[0] || []; cuRows = parsed.slice(1);
+      const tIdx = cuHeaders.indexOf('entity_type');
+      const types = [...new Set(cuRows.map(r => r[tIdx] || ''))].sort();
+      document.getElementById('cu-type').innerHTML = '<option value="all">모든 엔티티</option>' + types.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+      const btn = document.getElementById('tab-custom-btn');
+      btn.textContent = `${file.name} (${fmt(cuRows.length)})`;
+      btn.classList.remove('hidden');
+      setTab('custom'); applyCu();
+    };
+    function applyCu() {
+      const q = document.getElementById('cu-search').value.trim().toLowerCase();
+      const ft = document.getElementById('cu-type').value;
+      const tIdx = cuHeaders.indexOf('entity_type');
+      cuFiltered = cuRows.filter(r => {
+        if (ft !== 'all' && r[tIdx] !== ft) return false;
+        if (q && !r.join(' ').toLowerCase().includes(q)) return false;
+        return true;
+      });
+      cuPage = 1; renderCu();
+    }
+    function renderCu() {
+      const showCols = ['handle','entity_type','layer','text','x1','y1','points','source_note'].filter(c => cuHeaders.includes(c));
+      const idxs = showCols.map(c => cuHeaders.indexOf(c));
+      const pages = Math.max(1, Math.ceil(cuFiltered.length / 100));
+      const start = (cuPage - 1) * 100;
+      const slice = cuFiltered.slice(start, start + 100);
+      document.getElementById('cu-info').textContent = `${fmt(cuFiltered.length)} / ${fmt(cuRows.length)}행`;
+      document.getElementById('cu-page-info').textContent = `${start + 1}–${Math.min(start + 100, cuFiltered.length)} / ${fmt(cuFiltered.length)}행 (${cuPage}/${pages})`;
+      document.getElementById('cu-prev').disabled = cuPage <= 1;
+      document.getElementById('cu-next').disabled = cuPage >= pages;
+      document.getElementById('cu-head').innerHTML = `<tr>${showCols.map(c => `<th class="nowrap">${c}</th>`).join('')}</tr>`;
+      document.getElementById('cu-body').innerHTML = slice.map(r => `<tr>${idxs.map((i, k) => {
+        const v = String(r[i] ?? '');
+        return `<td class="${k < 2 ? 'mono nowrap' : ''}">${esc(v.length > 80 ? v.slice(0, 80) + '…' : v)}</td>`;
+      }).join('')}</tr>`).join('');
+    }
+    document.getElementById('cu-search').oninput = applyCu;
+    document.getElementById('cu-type').onchange = applyCu;
+    document.getElementById('cu-prev').onclick = () => { if (cuPage > 1) { cuPage--; renderCu(); } };
+    document.getElementById('cu-next').onclick = () => { cuPage++; renderCu(); };
+
+    window.addEventListener('resize', () => { if (activeTab === 'canvas') { resizeCanvas(); drawCanvas(); } });
+    setTab('overview');
+  </script>
+</body>
+</html>

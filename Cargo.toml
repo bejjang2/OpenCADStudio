@@ -43,6 +43,7 @@ members = [
     "crates/ocs_corridor",
     "crates/ocs_cloud_align",
     "crates/ocs_raster_trace",
+    "crates/ocs_pdf2cad",
 ]
 
 # Clippy warns at an `unsafe` block that has no `// SAFETY:` comment, the

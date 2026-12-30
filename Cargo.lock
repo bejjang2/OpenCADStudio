@@ -5164,6 +5164,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocs_pdf2cad"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "clap",
+ "env_logger",
+ "flate2",
+ "image",
+ "log",
+ "ocs_base",
+ "ocs_commands",
+ "ocs_io",
+ "ocs_model",
+ "ocs_raster_trace",
+ "ocs_render",
+ "opencaddocument",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ocs_plugin_api"
 version = "0.2.1"
 dependencies = [

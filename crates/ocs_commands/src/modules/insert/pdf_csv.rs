@@ -14,6 +14,7 @@ use document::entities::{
 use document::types::{Color, Handle, LineWeight, Vector2, Vector3};
 use document::{CadDocument, EntityType};
 
+use super::csv_cell::{guard, unguard};
 use crate::scene::model::pdf_vector::{compose_hangul_nfc, is_hangul};
 
 /// Column header written to exported review tables (UTF-8 BOM prepended).
@@ -41,8 +42,13 @@ pub const CSV_HEADER: [&str; 21] = [
     "source_note",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The length of a cell that a spreadsheet cut. Excel holds 32,767 characters
+/// in a cell and cuts a longer one of a CSV file at 32,759.
+const CUT_CELL: std::ops::RangeInclusive<usize> = 32_759..=32_767;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CsvAction {
+    #[default]
     Keep,
     Update,
     Delete,
@@ -59,7 +65,7 @@ pub enum CsvEntityKind {
     MText,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CsvRow {
     pub line_no: usize,
     pub handle: Option<u64>,
@@ -197,7 +203,8 @@ pub fn export_entities_csv_with_count(
 
     let mut write_entity = |out: &mut String, e: &EntityType| {
         let common = e.common();
-        let h_str = format!("{:X}", common.handle.value());
+        // A spreadsheet would read a bare 1E5 as a number.
+        let h_str = format!("0x{:X}", common.handle.value());
         let layer = compose_hangul_nfc(&common.layer);
         let color = fmt_color(common.color);
         let lw = fmt_lineweight(common.line_weight);
@@ -371,10 +378,10 @@ pub fn export_entities_csv_with_count(
             h_str,
             "KEEP".to_string(),
             kind.to_string(),
-            layer,
+            guard(&layer),
             color,
             lw,
-            text,
+            guard(&text),
             x1,
             y1,
             x2,
@@ -532,9 +539,9 @@ fn parse_handle(raw: &str) -> Result<Option<u64>, String> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
-    u64::from_str_radix(hex, 16)
-        .map(Some)
-        .map_err(|_| format!("invalid hex handle '{s}'"))
+    u64::from_str_radix(hex, 16).map(Some).map_err(|_| {
+        format!("invalid hex handle '{s}' (export the table again if a spreadsheet changed it)")
+    })
 }
 
 fn parse_color_rgb(raw: &str) -> Result<Option<[u8; 3]>, String> {
@@ -638,24 +645,47 @@ pub fn parse_csv_rows(raw: &str) -> Result<Vec<CsvRow>, Vec<CsvError>> {
             line_no: *line_no,
             message: msg,
         };
-        let handle = match parse_handle(&get(fields, "handle")) {
-            Ok(h) => h,
-            Err(m) => {
-                errors.push(err(m));
-                continue;
-            }
-        };
         let action_s = get(fields, "action").trim().to_ascii_uppercase();
         let action = match action_s.as_str() {
-            "" | "KEEP" => CsvAction::Keep,
             "UPDATE" | "EDIT" | "REPLACE" => CsvAction::Update,
             "DELETE" | "REMOVE" => CsvAction::Delete,
             "ADD" | "NEW" => CsvAction::Add,
+            // The rest of a row whose points a spreadsheet cut. It stands on a
+            // line of its own and begins with points.
+            _ if get(fields, "handle").contains(':') => continue,
+            "" | "KEEP" => CsvAction::Keep,
             other => {
                 errors.push(err(format!("unknown action '{other}' (use KEEP/UPDATE/DELETE/ADD)")));
                 continue;
             }
         };
+        let handle = match parse_handle(&get(fields, "handle")) {
+            Ok(h) => h,
+            Err(_) if action == CsvAction::Keep => None,
+            Err(m) => {
+                errors.push(err(m));
+                continue;
+            }
+        };
+        let text = compose_hangul_nfc(unguard(&get(fields, "text")));
+        // Nothing of a kept row is used, and only the handle of a deleted one.
+        // What a spreadsheet made of their other cells does not matter.
+        if action == CsvAction::Keep || (action == CsvAction::Delete && handle.is_some()) {
+            rows.push(CsvRow {
+                line_no: *line_no,
+                handle,
+                action,
+                text,
+                ..CsvRow::default()
+            });
+            continue;
+        }
+        if CUT_CELL.contains(&get(fields, "points").len()) {
+            errors.push(err(
+                "the points were cut, a spreadsheet cell holds 32,767 characters".to_string(),
+            ));
+            continue;
+        }
         let kind_s = get(fields, "entity_type").trim().to_ascii_uppercase();
         let entity_type = match kind_s.as_str() {
             "" => None,
@@ -672,7 +702,7 @@ pub fn parse_csv_rows(raw: &str) -> Result<Vec<CsvRow>, Vec<CsvError>> {
         };
 
         let layer = {
-            let l = compose_hangul_nfc(get(fields, "layer").trim());
+            let l = compose_hangul_nfc(unguard(get(fields, "layer").trim()));
             (!l.is_empty()).then_some(l)
         };
         let color_rgb = match parse_color_rgb(&get(fields, "color_rgb")) {
@@ -747,7 +777,7 @@ pub fn parse_csv_rows(raw: &str) -> Result<Vec<CsvRow>, Vec<CsvError>> {
             layer,
             color_rgb,
             lineweight,
-            text: compose_hangul_nfc(&get(fields, "text")),
+            text,
             x1,
             y1,
             x2,
@@ -1207,5 +1237,112 @@ mod tests {
         let arc = arc.expect("arc created");
         assert!((arc.start_angle - 1.5 * std::f64::consts::PI).abs() < 1e-6);
         assert!((arc.end_angle - 0.5 * std::f64::consts::PI).abs() < 1e-6);
+    }
+
+    /// A drawing with a text of handle 1E5 on layer 01.
+    fn doc_with_text(value: &str) -> CadDocument {
+        let mut doc = CadDocument::new();
+        let mut mt = MText::new();
+        mt.common.handle = Handle::new(0x1E5);
+        mt.common.layer = "01".to_string();
+        mt.value = value.to_string();
+        mt.height = 2.5;
+        let _ = doc.add_entity(EntityType::MText(Box::new(mt)));
+        doc
+    }
+
+    #[test]
+    fn a_spreadsheet_has_nothing_to_rewrite_in_the_table() {
+        let mut doc = doc_with_text("3-1");
+        let csv = export_entities_csv(&doc, &[], &HashMap::new());
+        // Excel makes 1.00E+05 of 1E5, 1 of 01 and a date of 3-1.
+        assert!(csv.contains("\n0x1E5,KEEP,MTEXT,'01,,,'3-1,"), "{csv}");
+
+        let rows = parse_csv_rows(&csv.replace(",KEEP,", ",UPDATE,")).expect("parses");
+        apply_csv_rows(&mut doc, &rows, "0").expect("applies");
+        let mut texts = doc.entities().filter_map(|e| match e {
+            EntityType::MText(m) => Some((m.value.as_str(), m.common.layer.as_str())),
+            _ => None,
+        });
+        assert_eq!(texts.next(), Some(("3-1", "01")));
+        assert_eq!(texts.next(), None);
+    }
+
+    #[test]
+    fn what_a_spreadsheet_rewrote_in_a_row_that_is_not_used_does_not_matter() {
+        // An older table that Excel saved: the handle 1E0 became a number.
+        let mut doc = doc_with_text("21");
+        let table = |first: &str| {
+            format!(
+                "handle,action,entity_type,text,x1,y1,height\n\
+                 1.00E+00,{first},LINE,,#NAME?,0,\n\
+                 1E5,UPDATE,MTEXT,22,1,2,2.5\n"
+            )
+        };
+        let rows = parse_csv_rows(&table("KEEP")).expect("a kept row is not checked");
+        let report = apply_csv_rows(&mut doc, &rows, "0").expect("applies");
+        assert_eq!(
+            report,
+            CsvApplyReport {
+                kept: 1,
+                updated: 1,
+                deleted: 0,
+                added: 0
+            }
+        );
+
+        let errs = parse_csv_rows(&table("DELETE")).expect_err("a deleted row needs its handle");
+        assert_eq!((errs.len(), errs[0].line_no), (1, 2));
+        assert!(errs[0].message.contains("1.00E+00"), "{}", errs[0].message);
+
+        // Only the handle of a deleted row counts.
+        let rows = parse_csv_rows(
+            "handle,action,entity_type,x1,points\n1E5,DELETE,LWPOLYLINE,#NAME?,1:2;3\n",
+        )
+        .expect("a deleted row is not checked");
+        assert_eq!(
+            (rows[0].action, rows[0].handle),
+            (CsvAction::Delete, Some(0x1E5))
+        );
+    }
+
+    #[test]
+    fn points_that_a_spreadsheet_cut_are_not_taken_for_the_whole() {
+        // Excel cuts a cell of a CSV file at 32,759 characters and puts the
+        // rest of the row on the next line.
+        let points = vec!["10:20.5"; 5000].join(";");
+        let (cut, rest) = points.split_at(32_759);
+        let table = |rows: &[&str]| {
+            format!(
+                "handle,action,entity_type,layer,points,closed,source_note\n{}\n",
+                rows.join("\n")
+            )
+        };
+        let row = |action: &str| format!("0x1E5,{action},LWPOLYLINE,0,{cut},,");
+        let rest = format!("{rest},TRUE,dense_polyline,,,,");
+        let other = "0x1E6,KEEP,LINE,0,,,";
+
+        for action in ["KEEP", "DELETE"] {
+            let rows = parse_csv_rows(&table(&[&row(action), &rest, other]))
+                .expect("the points are not used");
+            assert_eq!(rows.len(), 2, "the rest of the cut row is no row");
+        }
+        // The table may have been sorted, or the odd line deleted.
+        let update = row("UPDATE");
+        for rows in [
+            vec![update.as_str(), &rest, other],
+            vec![&update, other, &rest],
+            vec![&update, other],
+        ] {
+            let errs = parse_csv_rows(&table(&rows)).expect_err("half a polyline is refused");
+            assert_eq!((errs.len(), errs[0].line_no), (1, 2));
+            assert!(errs[0].message.contains("32,767"), "{}", errs[0].message);
+        }
+        // Points that were not cut may be as long as they like.
+        let whole = format!("0x1E5,UPDATE,LWPOLYLINE,0,{points},true,");
+        let rows = parse_csv_rows(&table(&[&whole])).expect("whole points");
+        assert_eq!(rows[0].points.len(), 5000);
+        // A handle that is no handle is not mistaken for such a rest.
+        assert!(parse_csv_rows(&table(&["0x1E5:,UPDATE,LINE,0,,,"])).is_err());
     }
 }

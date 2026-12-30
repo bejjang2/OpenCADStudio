@@ -8,6 +8,7 @@ pub mod block_cmdline;
 pub mod bscale;
 pub mod content_browser;
 pub mod create_block;
+mod csv_cell;
 pub mod design_center;
 pub mod dgn_import;
 pub mod edit_block;

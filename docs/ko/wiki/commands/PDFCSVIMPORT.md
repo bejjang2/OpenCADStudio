@@ -14,12 +14,13 @@ PDFCSVIMPORT [overrides.csv]
 | `action` | 동작 |
 |---|---|
 | `KEEP` | 객체를 변경하지 않고 그대로 둡니다. |
-| `UPDATE` | `handle`과 일치하는 객체에서 **변경된 칸만 제자리에서 수정**합니다. 문자 스타일, 정렬, 선종류 등 표에 없는 속성은 유지됩니다. `entity_type`(`LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE`, `SPLINE`, `MTEXT`)을 다른 종류로 바꾸면 새 객체로 교체합니다. |
+| `UPDATE` | `handle`과 일치하는 객체에서 **변경된 칸만 제자리에서 수정**합니다. 문자 스타일, 정렬, 선종류 등 표에 없는 속성은 유지됩니다. `entity_type`(`LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE`, `SPLINE`, `SOLID`, `HATCH`, `MTEXT`)을 다른 종류로 바꾸면 새 객체로 교체합니다. |
 | `DELETE` | `handle`과 일치하는 객체를 삭제합니다. |
 | `ADD` | 새 객체를 생성합니다(`handle`을 비우거나 `NEW`로 입력). |
 
 ## 참고
 - `UPDATE` 행의 빈 칸은 아무것도 바꾸지 않습니다. 문자를 지우려면 해당 행의 `action`을 `DELETE`로 설정하세요.
+- `SOLID` 행은 다각형 순서의 3점 또는 4점이 필요하며, 가져오기 시 DXF `1-2-4-3` 모서리 순서로 자동 변환됩니다. `HATCH` 행은 폴리라인 경계 기준 3점 이상이 필요하며, 다중 경로 해치의 외곽선을 수정해도 내부 구멍(island) 경로는 유지됩니다.
 - 한 줄 `TEXT` 객체는 표에 `MTEXT`로 표시되지만 그대로 `TEXT`로 유지됩니다. 줄바꿈이 추가되면 같은 모양의 `MTEXT`로 변환됩니다.
 - 잠긴 레이어에 있는 객체는 수정·삭제하지 않으며, 건너뛴 객체 수를 명령행에 안내합니다.
 - `points` 열은 세미콜론(`;`)으로 구분된 `x:y` 쌍을 받습니다. `LWPOLYLINE` 정점은 선택적 호 bulge(`x:y:bulge`)도 지원하며, 새 `SPLINE`이나 정점 수가 바뀐 `SPLINE`에는 유효한 클램프드 균일 B-spline 노트 벡터를 자동 생성합니다.

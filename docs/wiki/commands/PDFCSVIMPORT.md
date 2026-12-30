@@ -14,12 +14,13 @@ Run without a path on desktop to pick the CSV file from a file dialog. Reads a C
 | `action` | Behavior |
 |---|---|
 | `KEEP` | Leave the entity unchanged. |
-| `UPDATE` | Change the entity matching `handle`. Only what the row changed is set. The rest stays, also what has no column, such as the text style, the justification or the linetype. With another `entity_type` (`LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE`, `SPLINE`, `MTEXT`) the entity is replaced. |
+| `UPDATE` | Change the entity matching `handle`. Only what the row changed is set. The rest stays, also what has no column, such as the text style, the justification or the linetype. With another `entity_type` (`LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE`, `SPLINE`, `SOLID`, `HATCH`, `MTEXT`) the entity is replaced. |
 | `DELETE` | Remove the entity matching `handle`. |
 | `ADD` | Create a new entity (`handle` blank or `NEW`). |
 
 ## Notes
 - An empty cell of an `UPDATE` row changes nothing. To remove a text, set its row to `DELETE`.
+- `SOLID` rows require 3 or 4 points in polygon order (converted back to DXF `1-2-4-3` corner order automatically). `HATCH` rows require at least 3 points for polyline boundaries; updating the outer boundary of a multi-path hatch keeps its inner hole paths intact.
 - A single-line `TEXT` is listed as `MTEXT` and stays a `TEXT`. With a line break in it, it becomes an `MTEXT` of the same look.
 - Entities on a locked layer are neither changed nor deleted, and the command says how many there are.
 - `points` accepts semicolon-separated `x:y` pairs; `LWPOLYLINE` vertices also accept optional arc bulge values (`x:y:bulge`), and a new `SPLINE`, or one that gets another number of points, receives a valid clamped uniform B-spline knot vector.

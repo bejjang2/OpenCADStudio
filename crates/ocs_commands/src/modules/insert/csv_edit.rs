@@ -103,6 +103,103 @@ pub(super) fn edit(
             }
             s.flags.closed = closed;
         }
+        (EntityType::Solid(s), Some(CsvEntityKind::Solid)) => {
+            if !row.points.is_empty() {
+                match row.points.as_slice() {
+                    &[[x0, y0, _], [x1, y1, _], [x2, y2, _]] => {
+                        let z3 = s.third_corner.z;
+                        set(&mut s.first_corner.x, Some(x0));
+                        set(&mut s.first_corner.y, Some(y0));
+                        set(&mut s.second_corner.x, Some(x1));
+                        set(&mut s.second_corner.y, Some(y1));
+                        set(&mut s.third_corner.x, Some(x2));
+                        set(&mut s.third_corner.y, Some(y2));
+                        s.fourth_corner.x = s.third_corner.x;
+                        s.fourth_corner.y = s.third_corner.y;
+                        s.fourth_corner.z = z3;
+                    }
+                    &[[x0, y0, _], [x1, y1, _], [x2, y2, _], [x3, y3, _]] => {
+                        // CSV stores natural polygon order (p0-p1-p2-p3); DXF
+                        // SOLID stores bowtie order (p0-p1-p3-p2).
+                        set(&mut s.first_corner.x, Some(x0));
+                        set(&mut s.first_corner.y, Some(y0));
+                        set(&mut s.second_corner.x, Some(x1));
+                        set(&mut s.second_corner.y, Some(y1));
+                        set(&mut s.third_corner.x, Some(x3));
+                        set(&mut s.third_corner.y, Some(y3));
+                        set(&mut s.fourth_corner.x, Some(x2));
+                        set(&mut s.fourth_corner.y, Some(y2));
+                    }
+                    _ => {
+                        return Err(CsvError {
+                            line_no: row.line_no,
+                            message: "SOLID requires 3 or 4 points".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        (EntityType::Hatch(h), Some(CsvEntityKind::Hatch)) => {
+            if !row.text.is_empty() {
+                if row.text.eq_ignore_ascii_case("SOLID") {
+                    if !h.is_solid {
+                        h.is_solid = true;
+                        h.pattern.name = "SOLID".to_string();
+                    }
+                } else if row.text != compose_hangul_nfc(&h.pattern.name) {
+                    h.pattern.name = row.text.clone();
+                }
+            }
+            if !row.points.is_empty() {
+                let (exported_pts, _, _) = super::pdf_csv::hatch_export_boundary(h);
+                let unchanged = row.points.len()
+                    == exported_pts
+                        .split(';')
+                        .filter(|p| !p.is_empty())
+                        .count()
+                    && match h.paths.first().map(|p| p.edges.as_slice()) {
+                        Some([document::entities::BoundaryEdge::Polyline(poly)]) => poly
+                            .vertices
+                            .iter()
+                            .zip(&row.points)
+                            .all(|(v, &[x, y, b])| {
+                                changed(Some(x), v.x).is_none()
+                                    && changed(Some(y), v.y).is_none()
+                                    && changed(Some(b), v.z).is_none()
+                            }),
+                        _ => false,
+                    };
+                if !unchanged {
+                    if row.points.len() < 3 {
+                        return Err(CsvError {
+                            line_no: row.line_no,
+                            message: "HATCH requires at least 3 points".to_string(),
+                        });
+                    }
+                    let closed = row.closed.unwrap_or(true);
+                    let mut updated_first = false;
+                    if let Some(first_path) = h.paths.first_mut() {
+                        if let [document::entities::BoundaryEdge::Polyline(poly)] =
+                            first_path.edges.as_mut_slice()
+                        {
+                            let mut next = document::entities::PolylineEdge::new(Vec::new(), closed);
+                            for &[x, y, bulge] in &row.points {
+                                next.add_vertex(document::types::Vector2::new(x, y), bulge);
+                            }
+                            *poly = next;
+                            updated_first = true;
+                        }
+                    }
+                    if !updated_first {
+                        return Err(CsvError {
+                            line_no: row.line_no,
+                            message: "cannot update non-polyline HATCH boundary from CSV"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
         (EntityType::MText(m), Some(CsvEntityKind::MText)) => {
             korean = set_text(doc, &mut m.value, &mut m.style, &row.text);
             set(&mut m.insertion_point.x, row.x1);

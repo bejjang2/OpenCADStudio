@@ -1,15 +1,17 @@
 //! CSV review & override table for PDF/raster-to-CAD conversion.
 //!
 //! Lets users export converted entities (`LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE`,
-//! `SPLINE`, `MTEXT`) into an Excel-compatible UTF-8 BOM CSV, inspect or edit
-//! difficult items (such as unmapped Hangul text or imprecise traced shapes),
-//! and re-import the CSV to atomically keep, update, delete, or add entities.
+//! `SPLINE`, `SOLID`, `HATCH`, `MTEXT`) into an Excel-compatible UTF-8 BOM CSV,
+//! inspect or edit difficult items (such as unmapped Hangul text or imprecise
+//! traced shapes), and re-import the CSV to atomically keep, update, delete,
+//! or add entities.
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use document::entities::{
-    Arc, AttachmentPoint, Circle, Line, LwPolyline, LwVertex, MText, Spline,
+    Arc, AttachmentPoint, BoundaryEdge, BoundaryPath, Circle, Hatch, Line, LwPolyline, LwVertex,
+    MText, PolylineEdge, Solid, Spline,
 };
 use document::types::{Color, Handle, LineWeight, Vector2, Vector3};
 use document::{Document, EntityType};
@@ -63,6 +65,8 @@ pub enum CsvEntityKind {
     Circle,
     LwPolyline,
     Spline,
+    Solid,
+    Hatch,
     MText,
 }
 
@@ -176,6 +180,39 @@ fn fmt_poly_points(pts: impl Iterator<Item = (f64, f64, f64)>) -> String {
     })
     .collect::<Vec<_>>()
     .join(";")
+}
+
+pub(super) fn solid_is_triangle(s: &Solid) -> bool {
+    (s.third_corner.x - s.fourth_corner.x).abs() <= 1e-9
+        && (s.third_corner.y - s.fourth_corner.y).abs() <= 1e-9
+        && (s.third_corner.z - s.fourth_corner.z).abs() <= 1e-9
+}
+
+pub(super) fn hatch_export_boundary(h: &Hatch) -> (String, String, &'static str) {
+    let Some(path) = h.paths.first() else {
+        return (String::new(), "false".to_string(), "complex_hatch");
+    };
+    let multi = h.paths.len() > 1;
+    if let [BoundaryEdge::Polyline(poly)] = path.edges.as_slice() {
+        let pts_str = fmt_poly_points(poly.vertices.iter().map(|v| (v.x, v.y, v.z)));
+        let closed_str = if poly.is_closed { "true" } else { "false" }.to_string();
+        let note = if multi {
+            "complex_hatch"
+        } else if h.is_solid {
+            "solid_hatch"
+        } else {
+            "pattern_hatch"
+        };
+        return (pts_str, closed_str, note);
+    }
+    if !path.edges.is_empty() && path.edges.iter().all(|e| matches!(e, BoundaryEdge::Line(_))) {
+        let pts = path.edges.iter().filter_map(|e| match e {
+            BoundaryEdge::Line(l) => Some([l.start.x, l.start.y]),
+            _ => None,
+        });
+        return (fmt_points(pts), "true".to_string(), "complex_hatch");
+    }
+    (String::new(), "false".to_string(), "complex_hatch")
 }
 
 /// Export drawing entities (or all supported model-space entities if `handles`
@@ -315,6 +352,73 @@ pub fn export_entities_csv_with_count(
                     String::new(),
                     "complex_spline",
                 ),
+                EntityType::Solid(s) => {
+                    // DXF SOLID stores corners in 1-2-4-3 bowtie order; export
+                    // in natural polygon order (3 corners for triangles).
+                    let is_tri = solid_is_triangle(s);
+                    let pts_str = if is_tri {
+                        fmt_points(
+                            [s.first_corner, s.second_corner, s.third_corner]
+                                .into_iter()
+                                .map(|p| [p.x, p.y]),
+                        )
+                    } else {
+                        fmt_points(
+                            [
+                                s.first_corner,
+                                s.second_corner,
+                                s.fourth_corner,
+                                s.third_corner,
+                            ]
+                            .into_iter()
+                            .map(|p| [p.x, p.y]),
+                        )
+                    };
+                    (
+                        "SOLID",
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        pts_str,
+                        "true".to_string(),
+                        String::new(),
+                        String::new(),
+                        "solid_fill",
+                    )
+                }
+                EntityType::Hatch(h) => {
+                    let pattern = if h.is_solid {
+                        "SOLID".to_string()
+                    } else {
+                        compose_hangul_nfc(&h.pattern.name)
+                    };
+                    let (pts_str, closed_str, note) = hatch_export_boundary(h);
+                    (
+                        "HATCH",
+                        pattern,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        pts_str,
+                        closed_str,
+                        String::new(),
+                        String::new(),
+                        note,
+                    )
+                }
                 EntityType::MText(m) => {
                     let val = compose_hangul_nfc(&m.value);
                     let note = if val.chars().any(is_hangul) {
@@ -695,6 +799,8 @@ pub fn parse_csv_rows(raw: &str) -> Result<Vec<CsvRow>, Vec<CsvError>> {
             "CIRCLE" => Some(CsvEntityKind::Circle),
             "LWPOLYLINE" | "POLYLINE" => Some(CsvEntityKind::LwPolyline),
             "SPLINE" => Some(CsvEntityKind::Spline),
+            "SOLID" => Some(CsvEntityKind::Solid),
+            "HATCH" => Some(CsvEntityKind::Hatch),
             "MTEXT" | "TEXT" => Some(CsvEntityKind::MText),
             other => {
                 errors.push(err(format!("unsupported entity_type '{other}'")));
@@ -895,6 +1001,39 @@ pub(super) fn build_entity(
             sp.flags.planar = true;
             sp.flags.closed = row.closed.unwrap_or(false);
             EntityType::Spline(sp)
+        }
+        CsvEntityKind::Solid => match row.points.as_slice() {
+            &[[x0, y0, _], [x1, y1, _], [x2, y2, _]] => EntityType::Solid(Solid::triangle(
+                Vector3::new(x0, y0, 0.0),
+                Vector3::new(x1, y1, 0.0),
+                Vector3::new(x2, y2, 0.0),
+            )),
+            &[[x0, y0, _], [x1, y1, _], [x2, y2, _], [x3, y3, _]] => EntityType::Solid(Solid::new(
+                Vector3::new(x0, y0, 0.0),
+                Vector3::new(x1, y1, 0.0),
+                Vector3::new(x3, y3, 0.0),
+                Vector3::new(x2, y2, 0.0),
+            )),
+            _ => return Err(err("SOLID requires 3 or 4 points")),
+        },
+        CsvEntityKind::Hatch => {
+            if row.points.len() < 3 {
+                return Err(err("HATCH requires at least 3 points"));
+            }
+            let closed = row.closed.unwrap_or(true);
+            let mut edge = PolylineEdge::new(Vec::new(), closed);
+            for &[x, y, bulge] in &row.points {
+                edge.add_vertex(Vector2::new(x, y), bulge);
+            }
+            let mut boundary = BoundaryPath::external();
+            boundary.flags.set_polyline(true);
+            boundary.edges.push(BoundaryEdge::Polyline(edge));
+            let mut h = Hatch::solid();
+            if !row.text.is_empty() && !row.text.eq_ignore_ascii_case("SOLID") {
+                h.pattern.name = compose_hangul_nfc(&row.text);
+            }
+            h.add_path(boundary);
+            EntityType::Hatch(Box::new(h))
         }
         CsvEntityKind::MText => {
             let mut m = MText::new();
@@ -1370,5 +1509,112 @@ mod tests {
         assert_eq!(rows[0].points.len(), 5000);
         // A handle that is no handle is not mistaken for such a rest.
         assert!(parse_csv_rows(&table(&["0x1E5:,UPDATE,LINE,0,,,"])).is_err());
+    }
+
+    #[test]
+    fn solid_and_hatch_round_trip_and_update_in_place() {
+        let mut doc = Document::new();
+        // Quad SOLID stored in DXF bowtie order (1-2-4-3).
+        let mut quad = Solid::new(
+            Vector3::new(0.0, 0.0, 2.0),
+            Vector3::new(10.0, 0.0, 2.0),
+            Vector3::new(0.0, 5.0, 2.0),
+            Vector3::new(10.0, 5.0, 2.0),
+        );
+        quad.common.handle = doc.allocate_handle();
+        quad.common.layer = "PDF_Solid Fills".to_string();
+        let quad_h = quad.common.handle;
+        let _ = doc.add_entity(EntityType::Solid(quad));
+
+        let mut tri = Solid::triangle(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(4.0, 0.0, 0.0),
+            Vector3::new(2.0, 3.0, 0.0),
+        );
+        tri.common.handle = doc.allocate_handle();
+        let tri_h = tri.common.handle;
+        let _ = doc.add_entity(EntityType::Solid(tri));
+
+        let mut outer = PolylineEdge::new(Vec::new(), true);
+        outer.add_vertex(Vector2::new(0.0, 0.0), 0.5);
+        outer.add_vertex(Vector2::new(10.0, 0.0), 0.0);
+        outer.add_vertex(Vector2::new(10.0, 10.0), 0.0);
+        outer.add_vertex(Vector2::new(0.0, 10.0), 0.0);
+        let mut p0 = BoundaryPath::external();
+        p0.flags.set_polyline(true);
+        p0.edges.push(BoundaryEdge::Polyline(outer));
+
+        let mut hole = PolylineEdge::new(Vec::new(), true);
+        hole.add_vertex(Vector2::new(2.0, 2.0), 0.0);
+        hole.add_vertex(Vector2::new(8.0, 2.0), 0.0);
+        hole.add_vertex(Vector2::new(8.0, 8.0), 0.0);
+        let mut p1 = BoundaryPath::new();
+        p1.flags.set_polyline(true);
+        p1.edges.push(BoundaryEdge::Polyline(hole));
+
+        let mut hatch = Hatch::solid();
+        hatch.common.handle = doc.allocate_handle();
+        hatch.common.layer = "PDF_Geometry".to_string();
+        hatch.add_path(p0);
+        hatch.add_path(p1);
+        let hatch_h = hatch.common.handle;
+        let _ = doc.add_entity(EntityType::Hatch(Box::new(hatch)));
+
+        let (csv, count) = export_entities_csv_with_count(&doc, &[], &HashMap::new());
+        assert_eq!(count, 3);
+        // Quad exported in clean polygon order: (0,0) -> (10,0) -> (10,5) -> (0,5).
+        assert!(csv.contains("0:0;10:0;10:5;0:5"), "{csv}");
+        assert!(csv.contains("0:0;4:0;2:3"), "{csv}");
+        assert!(csv.contains("solid_fill"), "{csv}");
+        assert!(csv.contains("0:0:0.5;10:0;10:10;0:10"), "{csv}");
+        assert!(csv.contains("complex_hatch"), "{csv}");
+
+        // Update quad in place, update hatch outer boundary (hole must stay!), add a new SOLID.
+        let edited = format!(
+            "handle,action,entity_type,layer,text,points,closed\n\
+             0x{:X},UPDATE,SOLID,PDF_Solid Fills,,0:0;12:0;12:6;0:6,true\n\
+             0x{:X},UPDATE,HATCH,PDF_Geometry,SOLID,0:0:0.25;20:0;20:20;0:20,true\n\
+             NEW,ADD,SOLID,PDF_Solid Fills,,1:1;3:1;2:4,true\n",
+            quad_h.value(),
+            hatch_h.value()
+        );
+        let rows = parse_csv_rows(&edited).expect("valid csv");
+        let report = apply_csv_rows(&mut doc, &rows, "0").expect("applies");
+        assert_eq!(
+            report,
+            CsvApplyReport {
+                kept: 0,
+                updated: 2,
+                deleted: 0,
+                added: 1
+            }
+        );
+
+        let Some(EntityType::Solid(updated_quad)) = doc.get_entity(quad_h) else {
+            panic!("quad missing");
+        };
+        assert_eq!(updated_quad.second_corner, Vector3::new(12.0, 0.0, 2.0));
+        assert_eq!(updated_quad.fourth_corner, Vector3::new(12.0, 6.0, 2.0));
+        assert_eq!(updated_quad.third_corner, Vector3::new(0.0, 6.0, 2.0));
+        assert!(doc.get_entity(tri_h).is_some());
+
+        let Some(EntityType::Hatch(updated_hatch)) = doc.get_entity(hatch_h) else {
+            panic!("hatch missing");
+        };
+        assert_eq!(updated_hatch.paths.len(), 2, "hole path must be preserved");
+        assert!(updated_hatch.is_solid);
+        let BoundaryEdge::Polyline(first_edge) = &updated_hatch.paths[0].edges[0] else {
+            panic!("expected polyline edge");
+        };
+        assert_eq!(first_edge.vertices.len(), 4);
+        assert!((first_edge.vertices[0].z - 0.25).abs() < 1e-6);
+
+        // Reject invalid vertex counts atomically.
+        let bad = "handle,action,entity_type,points\nNEW,ADD,SOLID,0:0;1:1\nNEW,ADD,HATCH,0:0;1:1\n";
+        let bad_rows = parse_csv_rows(bad).expect("parses");
+        let errs = apply_csv_rows(&mut doc, &bad_rows, "0").expect_err("must reject");
+        assert_eq!(errs.len(), 2);
+        assert!(errs[0].message.contains("SOLID requires 3 or 4 points"));
+        assert!(errs[1].message.contains("HATCH requires at least 3 points"));
     }
 }

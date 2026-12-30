@@ -37,6 +37,8 @@ mod plan_lock_tests;
 mod server_prompt;
 #[cfg(test)]
 mod server_prompt_tests;
+#[cfg(test)]
+mod start_page_tests;
 #[doc(hidden)]
 pub use block_actions::{BlockBenchClipboard, BlockBenchHarness};
 mod block_alignment;
@@ -4834,10 +4836,8 @@ impl OpenCADStudio {
                     .into_iter()
                     .map(|p| Task::done(Message::FileOpen(FileOpenMsg::OpenExternal(p)))),
             )
-        } else if cfg.new || !cfg.script_lines.is_empty() {
-            Task::done(Message::Tab(TabMsg::New))
         } else {
-            Task::none()
+            s.first_drawing(cfg.new || !cfg.script_lines.is_empty())
         };
         let has_script = !cfg.script_lines.is_empty();
         let script = s.startup_script(cfg.script_lines, has_files);
@@ -5081,8 +5081,6 @@ pub use self::bootstrap::*;
 use crate::ui::messages::WebMsg;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ui::messages::UpdateMsg;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::ui::messages::TabMsg;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ui::messages::FileOpenMsg;
 use crate::command::result::DocumentEdit;

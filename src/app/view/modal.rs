@@ -443,6 +443,7 @@ impl OpenCADStudio {
                                 .prefs
                                 .install_updates_automatically,
                             app_menu_recent: self.prefs.app_menu_recent,
+                            start_page: self.prefs.start_page,
                             start_recent: self.prefs.start_recent,
                             start_recent_centre: self.prefs.start_recent_centre,
                             start_tutorials: self.prefs.start_tutorials,

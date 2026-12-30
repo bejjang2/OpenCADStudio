@@ -1369,6 +1369,12 @@ impl OpenCADStudio {
                     discussions: self.prefs.start_discussions,
                 },
             );
+            // Turned off, it leaves an empty window until a drawing opens.
+            let page = if self.start_page_shown() {
+                page
+            } else {
+                container(Space::new()).width(Fill).height(Fill).into()
+            };
             if crate::scene::pipeline::viewport_pipeline_initialized() {
                 stack![
                     page,
@@ -4578,6 +4584,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     self.doc_tabs_ui.hovered_doc_tab,
                     self.doc_tabs_ui.doc_tab_menu,
                     self.doc_tabs_ui.file_tabs_above_docks,
+                    self.start_page_shown(),
                     #[cfg(not(target_arch = "wasm32"))]
                     &self.windows.detached_tabs,
                     #[cfg(not(target_arch = "wasm32"))]
@@ -4691,6 +4698,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     self.doc_tabs_ui.hovered_doc_tab,
                     self.doc_tabs_ui.doc_tab_menu,
                     true,
+                    self.start_page_shown(),
                     #[cfg(not(target_arch = "wasm32"))]
                     &self.windows.detached_tabs,
                     #[cfg(not(target_arch = "wasm32"))]
@@ -4744,6 +4752,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     self.doc_tabs_ui.hovered_doc_tab,
                     self.doc_tabs_ui.doc_tab_menu,
                     self.doc_tabs_ui.file_tabs_above_docks,
+                    self.start_page_shown(),
                     #[cfg(not(target_arch = "wasm32"))]
                     &self.windows.detached_tabs,
                     #[cfg(not(target_arch = "wasm32"))]
@@ -5909,14 +5918,16 @@ impl OpenCADStudio {
 /// The ☰ menu of the drawing-tab bar (also the bar's right-click menu):
 /// Start, the open drawings (a check on the current one, a dot on unsaved
 /// ones), then New, Open, Save All and Close All.
-fn doc_tab_menu_items(
+pub(super) fn doc_tab_menu_items(
     tabs: &[DocumentTab],
     active_tab: usize,
     above_docks: bool,
+    show_start: bool,
 ) -> Vec<crate::ui::kit::menu::Item> {
     use crate::ui::kit::menu::{Item, Mark};
     let mut items = Vec::new();
-    if let Some(start) = tabs.iter().position(|tab| tab.is_start) {
+    let start = tabs.iter().position(|tab| tab.is_start);
+    if let Some(start) = start.filter(|_| show_start) {
         items.push(
             Item::new(t!("Start"), Message::DocTab(DocTabMsg::Menu(false, Some(start))))
                 .mark(Mark::Check(start == active_tab)),
@@ -5927,7 +5938,7 @@ fn doc_tab_menu_items(
         .enumerate()
         .filter(|(_, tab)| !tab.is_start)
         .collect();
-    if !drawings.is_empty() {
+    if !drawings.is_empty() && !items.is_empty() {
         items.push(Item::Separator);
     }
     for (idx, tab) in drawings {
@@ -5940,7 +5951,9 @@ fn doc_tab_menu_items(
             .dirty(tab.dirty),
         );
     }
-    items.push(Item::Separator);
+    if !items.is_empty() {
+        items.push(Item::Separator);
+    }
     items.push(Item::new(t!("New"), Message::Tab(TabMsg::New)));
     items.push(Item::new(t!("Open"), Message::FileOpen(FileOpenMsg::OpenFile)));
     items.push(Item::new(t!("Save All"), Message::DocTab(DocTabMsg::SaveAll)));
@@ -5967,7 +5980,12 @@ impl OpenCADStudio {
         use crate::ui::style::kit_metrics as km;
         let layer = self.doc_tabs_ui.doc_tab_menu.then_some(()).and_then(|()| {
             let bounds = crate::ui::wrap_bar::dropdown_bounds(DOC_TAB_MENU_ID)?;
-            let items = doc_tab_menu_items(&self.tabs, self.active_tab, self.doc_tabs_ui.file_tabs_above_docks);
+            let items = doc_tab_menu_items(
+                &self.tabs,
+                self.active_tab,
+                self.doc_tabs_ui.file_tabs_above_docks,
+                self.start_page_shown(),
+            );
             let width = crate::ui::kit::menu::width(&items);
             let x = (bounds.x + bounds.width - width)
                 .min(self.win_size.0 - width)
@@ -6111,6 +6129,7 @@ pub(super) fn doc_tab_bar<'a>(
     hovered_tab: Option<usize>,
     menu_open: bool,
     above_docks: bool,
+    show_start: bool,
     #[cfg(not(target_arch = "wasm32"))]
     detached_tabs: &'a std::collections::HashMap<u64, crate::app::tool_windows::WindowPlacement>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -6138,7 +6157,8 @@ pub(super) fn doc_tab_bar<'a>(
         .into();
 
     // Start: a home tab pinned at the left, one click away (#3171).
-    if let Some(start) = tabs.iter().position(|tab| tab.is_start) {
+    let start = tabs.iter().position(|tab| tab.is_start);
+    if let Some(start) = start.filter(|_| show_start) {
         let is_active = start == active_tab;
         let home: fn(&Theme) -> Color = if is_active {
             chrome::strong
@@ -6327,7 +6347,14 @@ pub(super) fn doc_tab_bar<'a>(
             container(Space::new())
                 .width(Fill)
                 .height(iced::Length::Fixed(km::TAB_H)),
-            move || menu::view(doc_tab_menu_items(tabs, active_tab, above_docks)),
+            move || {
+                menu::view(doc_tab_menu_items(
+                    tabs,
+                    active_tab,
+                    above_docks,
+                    show_start,
+                ))
+            },
         );
         row![
             tabs_row.wrap().vertical_spacing(km::TAB_GAP),
@@ -6346,7 +6373,14 @@ pub(super) fn doc_tab_bar<'a>(
             container(Space::new())
                 .width(Fill)
                 .height(iced::Length::Fixed(km::TAB_H)),
-            move || menu::view(doc_tab_menu_items(tabs, active_tab, above_docks)),
+            move || {
+                menu::view(doc_tab_menu_items(
+                    tabs,
+                    active_tab,
+                    above_docks,
+                    show_start,
+                ))
+            },
         );
         let strip = scrollable(tabs_row)
             .direction(iced::widget::scrollable::Direction::Horizontal(

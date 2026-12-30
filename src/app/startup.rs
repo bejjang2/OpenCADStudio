@@ -1,7 +1,27 @@
+#[cfg(not(target_arch = "wasm32"))]
+use super::Message;
 use super::{ModalKind, OpenCADStudio};
 use crate::scene::pipeline::{GpuAdapter, GpuStatus};
 
 impl OpenCADStudio {
+    /// Whether there is a Start page. The web app always has it, since it
+    /// starts without a drawing.
+    pub(super) fn start_page_shown(&self) -> bool {
+        self.prefs.start_page || cfg!(target_arch = "wasm32")
+    }
+
+    /// Opens the new drawing the program starts with, when it was `asked` for
+    /// one or has no Start page. It opens at once: a message would be lost
+    /// while a startup dialog is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn first_drawing(&mut self, asked: bool) -> iced::Task<Message> {
+        if asked || !self.start_page_shown() {
+            self.update(Message::Tab(crate::ui::messages::TabMsg::New))
+        } else {
+            iced::Task::none()
+        }
+    }
+
     pub(super) fn queue_startup_prompts(&mut self) {
         if crate::config::managed() {
             return;

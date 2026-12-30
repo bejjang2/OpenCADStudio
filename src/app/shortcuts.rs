@@ -639,7 +639,16 @@ impl OpenCADStudio {
                 } else {
                     count - 1
                 };
-                Message::Tab(TabMsg::Switch((self.active_tab + step) % count))
+                let mut next = (self.active_tab + step) % count;
+                if self.tabs[next].is_start && !self.start_page_shown() {
+                    next = (next + step) % count;
+                }
+                // Switching to the drawing that is open would still take its
+                // saved Ortho and snaps for the ones set since.
+                if next == self.active_tab {
+                    return Task::none();
+                }
+                Message::Tab(TabMsg::Switch(next))
             }
             // Ctrl+PgDn / Ctrl+PgUp (Cmd on macOS): the next / previous layout tab.
             "NEXTLAYOUT" | "PREVLAYOUT" => match self.neighbour_layout(action == "NEXTLAYOUT") {

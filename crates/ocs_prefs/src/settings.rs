@@ -727,6 +727,10 @@ pub struct UserSettings {
     /// The application menu under the logo lists the recent drawings.
     #[serde(default = "default_true")]
     pub app_menu_recent: bool,
+    /// There is a Start page. Without it the program starts with a new
+    /// drawing.
+    #[serde(default = "default_true")]
+    pub start_page: bool,
     /// The Start page shows the Recent Documents panel.
     #[serde(default = "default_true")]
     pub start_recent: bool,
@@ -1285,6 +1289,7 @@ impl Default for UserSettings {
             check_updates_at_startup: true,
             install_updates_automatically: false,
             app_menu_recent: true,
+            start_page: true,
             start_recent: true,
             start_recent_centre: false,
             start_tutorials: true,
@@ -1769,6 +1774,7 @@ impl UserSettings {
             M::CheckUpdatesAtStartupChanged(on) => self.check_updates_at_startup = on,
             M::InstallUpdatesAutomaticallyChanged(on) => self.install_updates_automatically = on,
             M::AppMenuRecentChanged(on) => self.app_menu_recent = on,
+            M::StartPageChanged(on) => self.start_page = on,
             M::StartRecentChanged(on) => self.start_recent = on,
             M::StartRecentCentreChanged(on) => self.start_recent_centre = on,
             M::StartTutorialsChanged(on) => self.start_tutorials = on,

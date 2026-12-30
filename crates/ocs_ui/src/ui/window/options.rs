@@ -69,6 +69,8 @@ pub struct AppPrefs {
     pub install_updates_automatically: bool,
     /// The application menu lists the recent drawings.
     pub app_menu_recent: bool,
+    /// There is a Start page.
+    pub start_page: bool,
     /// The Start page shows the Recent Documents panel.
     pub start_recent: bool,
     /// The Start page puts Recent Documents in the middle.
@@ -616,6 +618,12 @@ pub fn view_window<'a>(
                         switch(prefs.app_menu_recent)
                             .on_toggle(|v0| Message::Options(OptionsMsg::AppMenuRecentChanged(v0))),
                     ),
+                    Setting::new(
+                        crate::tr!("options", "start-page"),
+                        switch(prefs.start_page)
+                            .on_toggle(|v0| Message::Options(OptionsMsg::StartPageChanged(v0))),
+                    )
+                    .desc(crate::tr!("options", "start-page-desc")),
                     Setting::new(
                         crate::tr!("options", "start-recent"),
                         switch(prefs.start_recent)
@@ -2823,6 +2831,7 @@ pub enum OptionsMsg {
     /// Put a newer release found at startup in place without asking.
     InstallUpdatesAutomaticallyChanged(bool),
     AppMenuRecentChanged(bool),
+    StartPageChanged(bool),
     StartRecentChanged(bool),
     StartRecentCentreChanged(bool),
     StartTutorialsChanged(bool),

@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>__TITLE__ — PDF→CAD CSV &amp; 2D 뷰어</title>
   <style>
     :root {
@@ -33,6 +33,10 @@
       --warn: #b45309;
       --err: #b91c1c;
     }
+    :root { --target-size: 28px; }
+    @media (pointer: coarse) {
+      :root { --target-size: 44px; }
+    }
     * { box-sizing: border-box; }
     body {
       margin: 0;
@@ -41,14 +45,17 @@
       background: var(--bg);
       color: var(--fg);
       line-height: 1.45;
+      overflow-wrap: break-word;
     }
+    body.no-scroll { overflow: hidden; }
     .wrap { max-width: 1320px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
     .card-flush { background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
     .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .between { justify-content: space-between; }
-    h1 { margin: 0; font-size: 17px; font-weight: 600; }
-    h2 { margin: 0; font-size: 13px; font-weight: 600; }
+    h1 { margin: 0; font-size: clamp(1rem, 0.9rem + 0.6vw, 1.15rem); font-weight: 600; text-wrap: balance; }
+    h2 { margin: 0; font-size: 13px; font-weight: 600; text-wrap: balance; }
+    p { text-wrap: pretty; }
     .muted { color: var(--muted); font-size: 12px; }
     .ok { color: var(--ok); }
     .warn { color: var(--warn); }
@@ -56,20 +63,27 @@
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
     .btn {
       appearance: none; border: 1px solid var(--border); background: var(--bg); color: var(--fg);
-      border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+      border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+      min-block-size: var(--target-size); min-inline-size: var(--target-size);
+      -webkit-tap-highlight-color: transparent;
     }
     .btn:hover { opacity: 0.86; }
     .btn:disabled { opacity: 0.4; cursor: default; }
     .btn-primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 600; }
-    .btn-link { border: none; background: transparent; color: var(--link); padding: 0; font-size: 12px; cursor: pointer; }
+    .btn-link {
+      border: none; background: transparent; color: var(--link); padding: 2px 4px; font-size: 12px; cursor: pointer;
+      min-block-size: 24px;
+    }
     .btn-link:hover { text-decoration: underline; }
     input[type="search"], select {
       border: 1px solid var(--border); background: var(--bg); color: var(--fg);
       border-radius: 8px; padding: 6px 10px; font-size: 12px; outline: none;
+      min-block-size: var(--target-size);
     }
     input[type="search"]:focus, select:focus { border-color: var(--primary); }
     input[type="search"] { flex: 1; min-width: 180px; }
-    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; margin-top: 10px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin-top: 10px; }
     .kpi { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
     .kpi .k { font-size: 11px; color: var(--muted); }
     .kpi .v { font-size: 15px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
@@ -78,6 +92,7 @@
     .tab-btn {
       appearance: none; background: transparent; border: none; border-bottom: 2px solid transparent;
       color: var(--muted); padding: 8px 12px; font-size: 13px; font-weight: 500; cursor: pointer;
+      min-block-size: var(--target-size);
     }
     .tab-btn.active { color: var(--fg); border-bottom-color: var(--primary); }
     .scroll { overflow-x: auto; }
@@ -89,19 +104,54 @@
     .nowrap { white-space: nowrap; }
     .badge { display: inline-block; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); font-size: 11px; margin-right: 3px; }
     .canvas-box { position: relative; background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
-    canvas { display: block; width: 100%; height: 580px; touch-action: none; }
+    canvas { display: block; width: 100%; height: 62vh; height: clamp(320px, 64dvh, 620px); touch-action: none; user-select: none; -webkit-user-select: none; }
+    .canvas-box.expanded {
+      position: fixed; inset: 0; z-index: 1000; border-radius: 0; border: none;
+      width: 100vw; width: 100dvw; height: 100vh; height: 100dvh;
+      background: var(--bg);
+    }
+    .canvas-box.expanded canvas { width: 100%; height: 100%; }
+    .canvas-hud {
+      position: absolute;
+      top: max(10px, env(safe-area-inset-top, 0px));
+      right: max(10px, env(safe-area-inset-right, 0px));
+      display: none; gap: 6px; flex-wrap: wrap; justify-content: flex-end; z-index: 2;
+      max-width: calc(100% - 20px);
+    }
+    .canvas-box.expanded .canvas-hud { display: flex; }
+    .canvas-hud .btn { background: var(--card); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35); font-weight: 600; }
     .hint {
-      position: absolute; right: 10px; bottom: 10px; padding: 4px 8px; font-size: 11px;
-      background: var(--card); border: 1px solid var(--border); border-radius: 6px; color: var(--muted); pointer-events: none;
+      position: absolute;
+      right: max(10px, env(safe-area-inset-right, 0px));
+      bottom: max(10px, env(safe-area-inset-bottom, 0px));
+      left: max(10px, env(safe-area-inset-left, 0px));
+      display: flex; justify-content: flex-end; pointer-events: none;
+    }
+    .hint span {
+      padding: 4px 8px; font-size: 11px;
+      background: var(--card); border: 1px solid var(--border); border-radius: 6px; color: var(--muted);
+      opacity: 0.92; text-align: right;
+    }
+    .zoom-pill {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 52px; font-size: 12px; color: var(--muted);
     }
     .loading {
       position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-      background: rgba(15, 23, 42, 0.72); color: #fff; font-size: 13px;
+      background: rgba(15, 23, 42, 0.72); color: #fff; font-size: 13px; z-index: 3;
     }
     .hidden { display: none !important; }
     .warn-box { border: 1px solid var(--warn); background: var(--panel); border-radius: 10px; padding: 8px 12px; font-size: 12px; }
     .note-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
-    .layer-chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
+    .layer-chk {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer;
+      min-block-size: var(--target-size); padding-inline: 2px;
+    }
+    .layer-chk input { width: 16px; height: 16px; margin: 0; }
+    @media (pointer: coarse) {
+      .wrap { padding: 10px; gap: 10px; }
+      .card { padding: 10px 12px; }
+    }
   </style>
 </head>
 <body>
@@ -186,11 +236,13 @@
         <div class="row between">
           <div id="cv-page-tabs" class="row"></div>
           <div class="row">
-            <button id="cv-prev-p" class="btn">◀ 이전</button>
-            <button id="cv-next-p" class="btn">다음 ▶</button>
+            <button id="cv-prev-p" class="btn" aria-label="이전 페이지">◀ 이전</button>
+            <button id="cv-next-p" class="btn" aria-label="다음 페이지">다음 ▶</button>
             <button id="cv-fit" class="btn">전체 맞춤</button>
-            <button id="cv-in" class="btn">+</button>
-            <button id="cv-out" class="btn">−</button>
+            <button id="cv-out" class="btn" aria-label="축소">−</button>
+            <span id="cv-zoom" class="zoom-pill mono">100%</span>
+            <button id="cv-in" class="btn" aria-label="확대">+</button>
+            <button id="cv-expand" class="btn btn-primary" aria-label="도면 전체화면 확대">전체화면</button>
           </div>
         </div>
         <div class="row between" style="padding-top:6px; border-top:1px solid var(--border)">
@@ -204,10 +256,17 @@
           </div>
         </div>
       </div>
-      <div class="canvas-box">
-        <canvas id="cad-canvas"></canvas>
+      <div id="canvas-box" class="canvas-box">
+        <canvas id="cad-canvas" aria-label="2D CAD 도면 캔버스"></canvas>
+        <div class="canvas-hud">
+          <button id="hud-out" class="btn" aria-label="축소">−</button>
+          <span id="hud-zoom" class="btn mono" style="pointer-events:none; min-width:56px">100%</span>
+          <button id="hud-in" class="btn" aria-label="확대">+</button>
+          <button id="hud-fit" class="btn">맞춤</button>
+          <button id="hud-close" class="btn btn-primary" aria-label="전체화면 닫기">닫기</button>
+        </div>
         <div id="cv-loading" class="loading hidden">도면 데이터 압축 해제 중…</div>
-        <div class="hint">드래그: 이동 · 휠: 확대/축소 · 클릭: 문자/도형 선택</div>
+        <div class="hint"><span>한 손가락/드래그: 이동 · 두 손가락 핀치/휠: 확대·축소 · 더블탭: 확대 · 탭: 문자 선택</span></div>
       </div>
       <div id="cv-inspect" class="card muted">
         &quot;전체 문자&quot; 탭에서 &quot;도면 보기&quot;를 누르거나 도면 위 문자를 클릭하면 상세 정보가 표시됩니다.
@@ -513,9 +572,12 @@
       setTab('canvas');
       loadGeom().then(() => {
         updateCanvasPageUI();
-        const span = Math.max(PAGES[idx].bbox[2] - PAGES[idx].bbox[0], 40);
+        if (viewW <= 0 || viewH <= 0) resizeCanvas();
+        const bb = PAGES[idx].bbox || [0, 0, 420, 297];
+        const bw = Math.max(bb[2] - bb[0], 10), bh = Math.max(bb[3] - bb[1], 10);
+        if (viewW > 0 && viewH > 0) cam.fitScale = Math.min(viewW / (bw * 1.06), viewH / (bh * 1.06));
         cam.x = rec[4]; cam.y = rec[5];
-        cam.scale = Math.max(4, Math.min(20, 420 / (span * 0.15)));
+        cam.scale = Math.max(cam.fitScale * 3, Math.min(20, 420 / (bw * 0.15)));
         cam.init = true;
         document.getElementById('cv-inspect').innerHTML =
           `<span class="mono"><strong>p${rec[0]}</strong> · <span style="color:var(--link)">${esc(rec[1])}</span></span> · <strong>${esc(rec[3])}</strong> · (${rec[4]}, ${rec[5]}) mm`;
@@ -529,61 +591,100 @@
     document.getElementById('mt-next').onclick = () => { mtPage++; renderMt(); };
 
     // Canvas renderer
+    const canvasBox = document.getElementById('canvas-box');
     const canvas = document.getElementById('cad-canvas');
     const ctx = canvas.getContext('2d');
-    const cam = { x: 0, y: 0, scale: 1, init: false };
+    const cam = { x: 0, y: 0, scale: 1, fitScale: 1, init: false };
+    let viewW = 0, viewH = 0;
+
+    function minScale() { return Math.max(0.05, cam.fitScale * 0.4); }
+    function maxScale() { return Math.max(200, cam.fitScale * 40); }
+    function updateZoomLabel() {
+      const pct = Math.max(1, Math.round((cam.scale / (cam.fitScale || 1)) * 100)) + '%';
+      const z1 = document.getElementById('cv-zoom');
+      const z2 = document.getElementById('hud-zoom');
+      if (z1) z1.textContent = pct;
+      if (z2) z2.textContent = pct;
+    }
+    function zoomAt(factor, sx, sy) {
+      const wx0 = cam.x + (sx - viewW / 2) / cam.scale;
+      const wy0 = cam.y - (sy - viewH / 2) / cam.scale;
+      cam.scale = Math.max(minScale(), Math.min(maxScale(), cam.scale * factor));
+      const wx1 = cam.x + (sx - viewW / 2) / cam.scale;
+      const wy1 = cam.y - (sy - viewH / 2) / cam.scale;
+      cam.x += wx0 - wx1;
+      cam.y += wy0 - wy1;
+      drawCanvas();
+    }
 
     function resizeCanvas() {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const rect = canvas.getBoundingClientRect();
-      if (rect.width <= 0) return;
+      if (rect.width <= 0 || rect.height <= 0) return;
+      viewW = rect.width;
+      viewH = rect.height;
       canvas.width = Math.round(rect.width * dpr);
       canvas.height = Math.round(rect.height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
-    const w2s = (wx, wy) => {
-      const r = canvas.getBoundingClientRect();
-      return [r.width / 2 + (wx - cam.x) * cam.scale, r.height / 2 - (wy - cam.y) * cam.scale];
-    };
-    const s2w = (sx, sy) => {
-      const r = canvas.getBoundingClientRect();
-      return [cam.x + (sx - r.width / 2) / cam.scale, cam.y - (sy - r.height / 2) / cam.scale];
-    };
+    const s2w = (sx, sy) => [cam.x + (sx - viewW / 2) / cam.scale, cam.y - (sy - viewH / 2) / cam.scale];
     function fitCanvas() {
-      const r = canvas.getBoundingClientRect();
+      if (viewW <= 0 || viewH <= 0) resizeCanvas();
       const s = PAGES[currentIdx];
-      if (!s || r.width <= 0) return;
+      if (!s || viewW <= 0) return;
       const bb = s.bbox || [0, 0, 420, 297];
       const bw = Math.max(bb[2] - bb[0], 10);
       const bh = Math.max(bb[3] - bb[1], 10);
       cam.x = (bb[0] + bb[2]) / 2;
       cam.y = (bb[1] + bb[3]) / 2;
-      cam.scale = Math.min(r.width / (bw * 1.06), r.height / (bh * 1.06));
+      cam.fitScale = Math.min(viewW / (bw * 1.06), viewH / (bh * 1.06));
+      cam.scale = cam.fitScale;
       cam.init = true;
       drawCanvas();
     }
+    function setExpanded(on) {
+      canvasBox.classList.toggle('expanded', on);
+      document.body.classList.toggle('no-scroll', on);
+      document.getElementById('cv-expand').textContent = on ? '축소' : '전체화면';
+      requestAnimationFrame(() => {
+        resizeCanvas();
+        if (!cam.init) fitCanvas();
+        else drawCanvas();
+      });
+    }
+    document.getElementById('cv-expand').onclick = () => setExpanded(!canvasBox.classList.contains('expanded'));
+    document.getElementById('hud-close').onclick = () => setExpanded(false);
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && canvasBox.classList.contains('expanded')) setExpanded(false);
+    });
+
     function drawCanvas() {
       if (!GEOM_DATA || !PAGES[currentIdx]) return;
-      const r = canvas.getBoundingClientRect();
-      if (r.width <= 0) return;
+      if (viewW <= 0 || viewH <= 0) resizeCanvas();
+      if (viewW <= 0) return;
       const pageNo = PAGES[currentIdx].page;
       const pool = GEOM_DATA.pool;
       const pg = GEOM_DATA.pages[String(pageNo)];
       if (!pg) return;
 
+      updateZoomLabel();
+      const hw = viewW / 2, hh = viewH / 2, cx0 = cam.x, cy0 = cam.y, sc = cam.scale;
+      const px = wx => hw + (wx - cx0) * sc;
+      const py = wy => hh - (wy - cy0) * sc;
+
       const bg = cvVar('--bg', '#0f172a');
       const fg = cvVar('--fg', '#e5edf9');
       const muted = cvVar('--muted', '#93a4c3');
       const primary = cvVar('--primary', '#3b82f6');
-      ctx.fillStyle = bg; ctx.fillRect(0, 0, r.width, r.height);
+      ctx.fillStyle = bg; ctx.fillRect(0, 0, viewW, viewH);
 
       if (document.getElementById('chk-solid').checked && pg.s.length) {
         ctx.fillStyle = fg; ctx.globalAlpha = 0.55;
         ctx.beginPath();
         for (const id of pg.s) {
           const pts = pool[id]; if (!pts || pts.length < 6) continue;
-          const [x0, y0] = w2s(pts[0], pts[1]); ctx.moveTo(x0, y0);
-          for (let i = 2; i < pts.length; i += 2) { const [xi, yi] = w2s(pts[i], pts[i + 1]); ctx.lineTo(xi, yi); }
+          ctx.moveTo(px(pts[0]), py(pts[1]));
+          for (let i = 2; i < pts.length; i += 2) ctx.lineTo(px(pts[i]), py(pts[i + 1]));
           ctx.closePath();
         }
         ctx.fill(); ctx.globalAlpha = 1;
@@ -593,8 +694,8 @@
         ctx.beginPath();
         for (const id of pg.h) {
           const pts = pool[id]; if (!pts || pts.length < 6) continue;
-          const [x0, y0] = w2s(pts[0], pts[1]); ctx.moveTo(x0, y0);
-          for (let i = 2; i < pts.length; i += 2) { const [xi, yi] = w2s(pts[i], pts[i + 1]); ctx.lineTo(xi, yi); }
+          ctx.moveTo(px(pts[0]), py(pts[1]));
+          for (let i = 2; i < pts.length; i += 2) ctx.lineTo(px(pts[i]), py(pts[i + 1]));
           ctx.closePath();
         }
         ctx.fill(); ctx.globalAlpha = 1;
@@ -604,15 +705,14 @@
         ctx.beginPath();
         for (const id of pg.p) {
           const pts = pool[id]; if (!pts || pts.length < 4) continue;
-          const [x0, y0] = w2s(pts[0], pts[1]); ctx.moveTo(x0, y0);
-          for (let i = 2; i < pts.length; i += 2) { const [xi, yi] = w2s(pts[i], pts[i + 1]); ctx.lineTo(xi, yi); }
+          ctx.moveTo(px(pts[0]), py(pts[1]));
+          for (let i = 2; i < pts.length; i += 2) ctx.lineTo(px(pts[i]), py(pts[i + 1]));
         }
         ctx.stroke();
         if (pg.l && pg.l.length) {
           ctx.beginPath();
           for (const [x1, y1, x2, y2] of pg.l) {
-            const [sx1, sy1] = w2s(x1, y1); const [sx2, sy2] = w2s(x2, y2);
-            ctx.moveTo(sx1, sy1); ctx.lineTo(sx2, sy2);
+            ctx.moveTo(px(x1), py(y1)); ctx.lineTo(px(x2), py(y2));
           }
           ctx.stroke();
         }
@@ -620,29 +720,26 @@
       if (document.getElementById('chk-circle').checked) {
         ctx.strokeStyle = fg; ctx.lineWidth = 0.9;
         for (const [cx, cy, rad] of pg.c) {
-          const [sx, sy] = w2s(cx, cy);
-          ctx.beginPath(); ctx.arc(sx, sy, Math.max(0.8, rad * cam.scale), 0, Math.PI * 2); ctx.stroke();
+          ctx.beginPath(); ctx.arc(px(cx), py(cy), Math.max(0.8, rad * sc), 0, Math.PI * 2); ctx.stroke();
         }
         for (const [cx, cy, rad, sa, ea] of pg.a) {
-          const [sx, sy] = w2s(cx, cy);
-          ctx.beginPath(); ctx.arc(sx, sy, Math.max(0.8, rad * cam.scale), -ea * Math.PI / 180, -sa * Math.PI / 180); ctx.stroke();
+          ctx.beginPath(); ctx.arc(px(cx), py(cy), Math.max(0.8, rad * sc), -ea * Math.PI / 180, -sa * Math.PI / 180); ctx.stroke();
         }
         for (const [cx, cy, mx, my, ratio, sp, ep] of pg.e) {
           const maj = Math.hypot(mx, my);
           const min = maj * ratio;
           const rot = Math.atan2(my, mx);
-          const [sx, sy] = w2s(cx, cy);
           ctx.beginPath();
-          ctx.ellipse(sx, sy, Math.max(0.8, maj * cam.scale), Math.max(0.8, min * cam.scale), -rot, -ep, -sp);
+          ctx.ellipse(px(cx), py(cy), Math.max(0.8, maj * sc), Math.max(0.8, min * sc), -rot, -ep, -sp);
           ctx.stroke();
         }
       }
       if (document.getElementById('chk-text').checked) {
         const list = MTEXT_BY_PAGE[pageNo] || [];
         for (const t of list) {
-          const [sx, sy] = w2s(t[4], t[5]);
-          if (sx < -400 || sx > r.width + 400 || sy < -60 || sy > r.height + 60) continue;
-          const pxH = Math.max(3, (t[6] || 1.8) * cam.scale);
+          const sx = px(t[4]), sy = py(t[5]);
+          if (sx < -400 || sx > viewW + 400 || sy < -60 || sy > viewH + 60) continue;
+          const pxH = Math.max(3, (t[6] || 1.8) * sc);
           const isHl = highlightTarget && highlightTarget[0] === pageNo && highlightTarget[1] === t[1];
           ctx.fillStyle = isHl ? primary : fg;
           if (isHl) {
@@ -661,52 +758,115 @@
       }
     }
 
-    let drag = false, moved = false, lx = 0, ly = 0;
-    canvas.addEventListener('pointerdown', e => { drag = true; moved = false; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); });
-    canvas.addEventListener('pointermove', e => {
-      if (!drag) return;
-      const dx = e.clientX - lx, dy = e.clientY - ly;
-      if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
-      cam.x -= dx / cam.scale; cam.y += dy / cam.scale;
-      lx = e.clientX; ly = e.clientY; drawCanvas();
-    });
-    canvas.addEventListener('pointerup', e => {
-      if (!drag) return;
-      drag = false;
-      if (!moved && PAGES[currentIdx]) {
-        const rect = canvas.getBoundingClientRect();
-        const [wx, wy] = s2w(e.clientX - rect.left, e.clientY - rect.top);
-        const pageNo = PAGES[currentIdx].page;
-        const list = MTEXT_BY_PAGE[pageNo] || [];
-        let best = null, bestD = 12 / cam.scale;
-        for (const t of list) {
-          const h = t[6] || 2.0;
-          const w = Math.max(h, t[3].length * h * 0.65);
-          if (wx >= t[4] - bestD && wx <= t[4] + w + bestD && Math.abs(wy - t[5]) <= h + bestD) {
-            const d = Math.hypot(wx - t[4], wy - t[5]);
-            if (!best || d < bestD) { best = t; bestD = d; }
-          }
-        }
-        if (best) {
-          highlightTarget = best;
-          document.getElementById('cv-inspect').innerHTML =
-            `<span class="mono"><strong>p${best[0]}</strong> · <span style="color:var(--link)">${esc(best[1])}</span></span> · <strong>${esc(best[3])}</strong> · (${best[4]}, ${best[5]}) mm`;
-          drawCanvas();
+    // Multi-touch pointer controller: 1-finger/mouse pan, 2-finger pinch-zoom + pan, double-tap zoom, tap hit test
+    const pointers = new Map();
+    let moved = false, pinched = false, pinchDist = 0, pinchMidX = 0, pinchMidY = 0;
+    let lastTapTime = 0, lastTapX = 0, lastTapY = 0;
+
+    function selectTextAt(sx, sy) {
+      if (!PAGES[currentIdx]) return;
+      const [wx, wy] = s2w(sx, sy);
+      const pageNo = PAGES[currentIdx].page;
+      const list = MTEXT_BY_PAGE[pageNo] || [];
+      let best = null, bestD = 16 / cam.scale;
+      for (const t of list) {
+        const h = t[6] || 2.0;
+        const w = Math.max(h, t[3].length * h * 0.65);
+        if (wx >= t[4] - bestD && wx <= t[4] + w + bestD && Math.abs(wy - t[5]) <= h + bestD) {
+          const d = Math.hypot(wx - t[4], wy - t[5]);
+          if (!best || d < bestD) { best = t; bestD = d; }
         }
       }
+      if (best) {
+        highlightTarget = best;
+        document.getElementById('cv-inspect').innerHTML =
+          `<span class="mono"><strong>p${best[0]}</strong> · <span style="color:var(--link)">${esc(best[1])}</span></span> · <strong>${esc(best[3])}</strong> · (${best[4]}, ${best[5]}) mm`;
+        drawCanvas();
+      }
+    }
+
+    function beginPinch() {
+      const pts = [...pointers.values()];
+      if (pts.length < 2) return;
+      pinched = true; moved = true;
+      pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      pinchMidX = (pts[0].x + pts[1].x) / 2;
+      pinchMidY = (pts[0].y + pts[1].y) / 2;
+    }
+
+    canvas.addEventListener('pointerdown', e => {
+      try { canvas.setPointerCapture(e.pointerId); } catch {}
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 1) { moved = false; pinched = false; }
+      else if (pointers.size === 2) { beginPinch(); }
     });
+    canvas.addEventListener('pointermove', e => {
+      const prev = pointers.get(e.pointerId);
+      if (!prev) return;
+      const cur = { x: e.clientX, y: e.clientY };
+      if (pointers.size >= 2) {
+        pointers.set(e.pointerId, cur);
+        const pts = [...pointers.values()];
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const midX = (pts[0].x + pts[1].x) / 2;
+        const midY = (pts[0].y + pts[1].y) / 2;
+        if (pinchDist > 10 && dist > 10) {
+          const rect = canvas.getBoundingClientRect();
+          const sxPrev = pinchMidX - rect.left, syPrev = pinchMidY - rect.top;
+          const sxCur = midX - rect.left, syCur = midY - rect.top;
+          const wx0 = cam.x + (sxPrev - viewW / 2) / cam.scale;
+          const wy0 = cam.y - (syPrev - viewH / 2) / cam.scale;
+          cam.scale = Math.max(minScale(), Math.min(maxScale(), cam.scale * (dist / pinchDist)));
+          const wx1 = cam.x + (sxCur - viewW / 2) / cam.scale;
+          const wy1 = cam.y - (syCur - viewH / 2) / cam.scale;
+          cam.x += wx0 - wx1;
+          cam.y += wy0 - wy1;
+          drawCanvas();
+        }
+        pinchDist = dist; pinchMidX = midX; pinchMidY = midY;
+      } else {
+        const dx = cur.x - prev.x, dy = cur.y - prev.y;
+        pointers.set(e.pointerId, cur);
+        if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+        cam.x -= dx / cam.scale; cam.y += dy / cam.scale;
+        drawCanvas();
+      }
+    });
+    function endPointer(e, isCancel) {
+      if (!pointers.has(e.pointerId)) return;
+      pointers.delete(e.pointerId);
+      if (pointers.size === 1) { pinchDist = 0; return; }
+      if (!isCancel && !moved && !pinched && pointers.size === 0) {
+        const rect = canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+        const now = Date.now();
+        if (now - lastTapTime < 300 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 28) {
+          lastTapTime = 0;
+          if (cam.scale > cam.fitScale * 2.2) fitCanvas();
+          else zoomAt(2.5, sx, sy);
+        } else {
+          lastTapTime = now; lastTapX = e.clientX; lastTapY = e.clientY;
+          selectTextAt(sx, sy);
+        }
+      }
+      if (pointers.size === 0) { pinched = false; pinchDist = 0; }
+    }
+    canvas.addEventListener('pointerup', e => endPointer(e, false));
+    canvas.addEventListener('pointercancel', e => endPointer(e, true));
+    canvas.addEventListener('lostpointercapture', e => endPointer(e, true));
+    // Prevent native Safari/WebView pinch-zoom & scroll hijacking inside the canvas box only
+    canvas.addEventListener('touchmove', e => { if (e.touches.length >= 1) e.preventDefault(); }, { passive: false });
     canvas.addEventListener('wheel', e => {
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
-      const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
-      const [wx0, wy0] = s2w(sx, sy);
-      cam.scale = Math.max(0.1, Math.min(120, cam.scale * (e.deltaY < 0 ? 1.25 : 0.8)));
-      const [wx1, wy1] = s2w(sx, sy);
-      cam.x += wx0 - wx1; cam.y += wy0 - wy1; drawCanvas();
+      zoomAt(e.deltaY < 0 ? 1.25 : 0.8, e.clientX - rect.left, e.clientY - rect.top);
     }, { passive: false });
     document.getElementById('cv-fit').onclick = fitCanvas;
-    document.getElementById('cv-in').onclick = () => { cam.scale = Math.min(120, cam.scale * 1.35); drawCanvas(); };
-    document.getElementById('cv-out').onclick = () => { cam.scale = Math.max(0.1, cam.scale / 1.35); drawCanvas(); };
+    document.getElementById('hud-fit').onclick = fitCanvas;
+    document.getElementById('cv-in').onclick = () => zoomAt(1.35, viewW / 2, viewH / 2);
+    document.getElementById('hud-in').onclick = () => zoomAt(1.35, viewW / 2, viewH / 2);
+    document.getElementById('cv-out').onclick = () => zoomAt(1 / 1.35, viewW / 2, viewH / 2);
+    document.getElementById('hud-out').onclick = () => zoomAt(1 / 1.35, viewW / 2, viewH / 2);
     ['chk-text','chk-poly','chk-solid','chk-hatch','chk-circle'].forEach(id => document.getElementById(id).onchange = drawCanvas);
 
     // Custom CSV loader

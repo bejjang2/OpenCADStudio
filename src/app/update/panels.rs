@@ -1264,7 +1264,10 @@ impl OpenCADStudio {
                 // it was built: an earlier close in the same batch may have
                 // shifted or removed the tab a captured index referred to.
                 match self.tabs.iter().position(|tab| tab.id == tab_id) {
-                    Some(idx) => self.on_tab_close(idx),
+                    Some(idx) => {
+                        let close = self.on_tab_close(idx);
+                        Task::batch([close, self.leave_no_empty_window()])
+                    }
                     // Already closed by an earlier message — nothing to do.
                     None => Task::none(),
                 }

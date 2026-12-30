@@ -58,7 +58,28 @@ impl OpenCADStudio {
             }
             tasks.push(self.on_tab_close(idx));
         }
+        tasks.push(self.leave_no_empty_window());
         Task::batch(tasks)
+    }
+
+    /// Without a Start page the main window always shows a drawing: an open
+    /// one comes to the front, or a new one opens. A file that is still
+    /// opening comes first: the end of its open asks again.
+    pub(in crate::app) fn leave_no_empty_window(&mut self) -> Task<Message> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.tabs[self.main_window_tab_index()].is_start
+            && !self.start_page_shown()
+            && self.file_jobs.opening.is_none()
+        {
+            use crate::ui::messages::TabMsg;
+            let drawing = self
+                .tabs
+                .iter()
+                .rposition(|tab| !tab.is_start && !self.is_tab_detached(tab.id));
+            // Not through `update`: an open startup dialog would stop it.
+            return self.update_tab(drawing.map_or(TabMsg::New, TabMsg::Switch));
+        }
+        Task::none()
     }
 
     /// Remove tab `idx` and run full cleanup (MText/tool/grip/attr/modal/automation

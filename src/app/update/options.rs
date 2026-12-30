@@ -36,14 +36,14 @@ impl OpenCADStudio {
                 self.options_apply();
                 self.options_forget();
                 self.close_active_modal();
-                Task::none()
+                self.leave_no_empty_window()
             }
             // Cancel and the window's × put every change back and close,
             // without asking.
             OptionsMsg::Close => {
                 self.options_discard();
                 self.close_active_modal();
-                Task::none()
+                self.leave_no_empty_window()
             }
             OptionsMsg::PlanLockChanged(on) => {
                 // Open documents keep their own state: see `plan_lock.rs`.

@@ -5,9 +5,10 @@ use crate::scene::pipeline::{GpuAdapter, GpuStatus};
 
 impl OpenCADStudio {
     /// Whether there is a Start page. The web app always has it, since it
-    /// starts without a drawing.
+    /// starts without a drawing. A session without a window keeps it too: no
+    /// drawing opens there by itself.
     pub(super) fn start_page_shown(&self) -> bool {
-        self.prefs.start_page || cfg!(target_arch = "wasm32")
+        self.prefs.start_page || self.lifecycle.headless || cfg!(target_arch = "wasm32")
     }
 
     /// Opens the new drawing the program starts with, when it was `asked` for

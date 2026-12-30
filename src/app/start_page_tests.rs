@@ -4,7 +4,10 @@ use super::view::doc_tab_menu_items;
 use super::{Message, OpenCADStudio};
 use crate::io::OpenLoadError;
 use crate::ui::kit::menu::Item;
-use crate::ui::messages::{DocumentFileMsg, FileOpenMsg, RecoveryMsg, StatusBarMsg, TabMsg};
+use crate::ui::messages::{
+    DocTabMsg, DocumentFileMsg, FileOpenMsg, RecoveryMsg, SaveMsg, StatusBarMsg, TabMsg,
+    UnsavedDialogMsg,
+};
 use crate::ui::window::options::OptionsMsg;
 use crate::ui::window::shortcuts::ShortcutMsg;
 
@@ -116,15 +119,148 @@ fn ctrl_tab_with_a_single_drawing_changes_nothing() {
     assert_eq!(app.drafting_settings.ortho_mode, !before, "Ortho stays set");
 }
 
+/// Closes the drawing that shows.
+fn close(app: &mut OpenCADStudio) {
+    let id = app.tabs[app.active_tab].id;
+    let _ = app.update(Message::Tab(TabMsg::Close(id)));
+}
+
+/// The ways the last drawing closes.
+const CLOSINGS: [(&str, fn(&mut OpenCADStudio)); 4] = [
+    ("closed", close),
+    ("closed after a cancelled save", |app| {
+        let i = app.active_tab;
+        app.tabs[i].dirty = true;
+        close(app);
+        let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save));
+        let _ = app.update(Message::Save(SaveMsg::DialogCancel));
+        assert!(app.pending.pending_close.is_some(), "noted for later");
+        app.tabs[i].dirty = false;
+        close(app);
+    }),
+    ("closed with all", |app| {
+        let _ = app.update(Message::DocTab(DocTabMsg::CloseAll));
+    }),
+    ("closed without saving", |app| {
+        let i = app.active_tab;
+        app.tabs[i].dirty = true;
+        close(app);
+        assert_eq!(app.active_tab, i, "first the question");
+        let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Discard));
+    }),
+];
+
 #[test]
-fn closing_the_last_drawing_leaves_an_empty_window() {
+fn closing_the_last_drawing_opens_a_new_one() {
+    for (way, close_last) in CLOSINGS {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.first_drawing(true);
+        close_last(&mut app);
+        assert!(on_start(&app), "{way}: the page is there");
+        assert_eq!(app.tabs.len(), 1, "{way}");
+
+        turn(&mut app, false);
+        let _ = app.first_drawing(false);
+        let last = app.tabs[1].id;
+        let _ = app.update(Message::Tab(TabMsg::New));
+        close(&mut app);
+        assert_eq!(app.tabs.len(), 2, "{way}: one is left");
+        assert_eq!(app.tabs[app.active_tab].id, last, "{way}");
+
+        let _ = app.update(Message::StatusBar(StatusBarMsg::ToggleOrtho));
+        let ortho = app.drafting_settings.ortho_mode;
+        close_last(&mut app);
+        assert!(!on_start(&app), "{way}: an empty window");
+        assert_eq!(app.tabs.len(), 2, "{way}");
+        assert_ne!(app.tabs[app.active_tab].id, last, "{way}");
+        let kept = app.drafting_settings.ortho_mode;
+        assert_eq!(kept, ortho, "{way}: Ortho stays set");
+    }
+}
+
+#[test]
+fn a_drawing_in_its_own_window_does_not_fill_the_main_one() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.windows.main_window = Some(iced::window::Id::unique());
+    turn(&mut app, false);
+    let _ = app.first_drawing(false);
+    let main = app.tabs[1].id;
+    let _ = app.update(Message::Tab(TabMsg::New));
+    let own = app.tabs[2].id;
+    let _ = app.update(Message::Tab(TabMsg::Detach(own)));
+    let _ = app.update(Message::Tab(TabMsg::Close(main)));
+    let shown = &app.tabs[app.main_window_tab_index()];
+    assert!(!shown.is_start, "an empty window");
+    assert!(shown.id != own && app.tabs.len() == 3);
+}
+
+#[test]
+fn turning_the_page_off_shows_a_drawing() {
+    let options = |app: &mut OpenCADStudio, end: OptionsMsg| {
+        let _ = app.update(Message::Options(OptionsMsg::Open));
+        turn(app, false);
+        let _ = app.update(Message::Options(end));
+    };
+    let mut app = OpenCADStudio::new_for_test();
+    options(&mut app, OptionsMsg::Close);
+    assert!(app.start_page_shown(), "Cancel takes it back");
+    assert!(on_start(&app));
+    options(&mut app, OptionsMsg::Ok);
+    assert!(!on_start(&app), "an empty window");
+    assert_eq!(app.tabs.len(), 2);
+
+    // An open drawing comes to the front instead.
+    let mut app = OpenCADStudio::new_for_test();
+    let _ = app.first_drawing(true);
+    let id = app.tabs[1].id;
+    let _ = app.update(Message::Tab(TabMsg::Switch(0)));
+    options(&mut app, OptionsMsg::Ok);
+    assert_eq!(app.tabs[app.active_tab].id, id);
+    assert_eq!(app.tabs.len(), 2);
+}
+
+#[test]
+fn a_drawing_that_stays_open_brings_no_new_one() {
     let mut app = OpenCADStudio::new_for_test();
     turn(&mut app, false);
     let _ = app.first_drawing(false);
-    let id = app.tabs[app.active_tab].id;
-    let _ = app.update(Message::Tab(TabMsg::Close(id)));
-    assert!(on_start(&app));
-    assert!(shown(&app).is_empty(), "{:?}", shown(&app));
+    let id = app.tabs[1].id;
+    app.tabs[1].dirty = true;
+    close(&mut app);
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Cancel));
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.tabs[app.active_tab].id, id);
+}
+
+#[test]
+fn a_file_on_its_way_needs_no_new_drawing() {
+    // With SDI the file closes the drawing itself.
+    for sdi in [false, true] {
+        let mut app = OpenCADStudio::new_for_test();
+        turn(&mut app, false);
+        let _ = app.first_drawing(false);
+        app.sdi = sdi;
+        open(&mut app, if sdi { "sdi.dwg" } else { "slow.dwg" });
+        if !sdi {
+            close(&mut app);
+        }
+        assert_eq!(app.tabs.len(), 1, "SDI {sdi}: the file is on its way");
+        fail(&mut app, false);
+        let _ = app.update(Message::Recovery(RecoveryMsg::Close));
+        assert_eq!(app.tabs.len(), 2, "SDI {sdi}: an empty window");
+    }
+}
+
+#[test]
+fn a_session_without_a_window_gets_no_drawing_by_itself() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.lifecycle.headless = true;
+    turn(&mut app, false);
+    let _ = app.update(Message::Tab(TabMsg::New));
+    close(&mut app);
+    assert_eq!(app.tabs.len(), 1, "closed");
+    open(&mut app, "headless.txt");
+    assert_eq!(app.tabs.len(), 1, "not opened");
 }
 
 /// A file that holds no drawing.

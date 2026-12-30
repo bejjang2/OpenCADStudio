@@ -4,6 +4,7 @@ use crate::ui::messages::WebMsg;
 use crate::ui::messages::FileOpenMsg;
 use crate::ui::messages::SpaceMsg;
 use crate::ui::messages::ScriptMsg;
+use crate::ui::messages::TabMsg;
 
 impl OpenCADStudio {
     pub(in crate::app) fn on_open_file(&mut self) -> Task<Message> {
@@ -151,7 +152,9 @@ impl OpenCADStudio {
         }
     }
 
-    /// Start the next drawing a second launch handed us, if any.
+    /// Start the next drawing a second launch handed us, if any. Without one,
+    /// a file that did not open leaves a new drawing when there is no Start
+    /// page to go back to.
     ///
     /// Must be called from EVERY path that clears `opening` — completion, error
     /// and cancel alike. Draining only the success path would strand the queue
@@ -159,6 +162,10 @@ impl OpenCADStudio {
     pub(in crate::app) fn drain_pending_open(&mut self) -> Task<Message> {
         match self.pending.pending_opens.pop_front() {
             Some(p) => Task::done(Message::FileOpen(FileOpenMsg::OpenExternal(p))),
+            // Not through `update`: an open startup dialog would stop it.
+            None if self.tabs[self.active_tab].is_start && !self.start_page_shown() => {
+                self.update_tab(TabMsg::New)
+            }
             None => Task::none(),
         }
     }

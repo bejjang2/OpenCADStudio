@@ -51,7 +51,7 @@ impl OpenCADStudio {
                                 crate::tf!("Recent file no longer exists: {}", path.display())
                                     .as_ref(),
                             );
-                            Task::none()
+                            self.drain_pending_open()
                         }
                     }
                 }

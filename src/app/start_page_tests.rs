@@ -2,8 +2,9 @@
 
 use super::view::doc_tab_menu_items;
 use super::{Message, OpenCADStudio};
+use crate::io::OpenLoadError;
 use crate::ui::kit::menu::Item;
-use crate::ui::messages::{StatusBarMsg, TabMsg};
+use crate::ui::messages::{DocumentFileMsg, FileOpenMsg, RecoveryMsg, StatusBarMsg, TabMsg};
 use crate::ui::window::options::OptionsMsg;
 use crate::ui::window::shortcuts::ShortcutMsg;
 
@@ -124,4 +125,120 @@ fn closing_the_last_drawing_leaves_an_empty_window() {
     let _ = app.update(Message::Tab(TabMsg::Close(id)));
     assert!(on_start(&app));
     assert!(shown(&app).is_empty(), "{:?}", shown(&app));
+}
+
+/// A file that holds no drawing.
+fn file(name: &str) -> std::path::PathBuf {
+    let name = format!("ocs_start_page_{}_{name}", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, b"x").unwrap();
+    path
+}
+
+/// Hands the program such a file, as a double-click does. Its read is a task
+/// that the tests do not run.
+fn open(app: &mut OpenCADStudio, name: &str) {
+    let path = file(name);
+    let _ = app.update(Message::FileOpen(FileOpenMsg::OpenExternal(path.clone())));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Ends the read of that file with an error.
+fn fail(app: &mut OpenCADStudio, recovery_available: bool) {
+    let id = app.file_jobs.opening.as_ref().expect("a file opens").id;
+    let error = OpenLoadError {
+        recovery_available,
+        ..OpenLoadError::from("boom")
+    };
+    let _ = app.update(Message::DocumentFile(DocumentFileMsg::FileOpened(
+        id,
+        Err(error),
+    )));
+}
+
+/// The ways an open ends without a drawing.
+const FAILURES: [(&str, fn(&mut OpenCADStudio)); 5] = [
+    ("damaged", |app| {
+        open(app, "damaged.dwg");
+        fail(app, false);
+        let _ = app.update(Message::Recovery(RecoveryMsg::Close));
+    }),
+    ("recovery declined", |app| {
+        open(app, "declined.dwg");
+        fail(app, true);
+        let _ = app.update(Message::CloseModal);
+    }),
+    ("cancelled", |app| {
+        open(app, "cancelled.dwg");
+        let _ = app.update(Message::FileOpen(FileOpenMsg::OpenCancel));
+    }),
+    ("not a drawing", |app| open(app, "notes.txt")),
+    ("no such file", |app| {
+        let path = std::env::temp_dir().join("ocs_start_page_no_such_file.dwg");
+        let _ = app.update(Message::FileOpen(FileOpenMsg::OpenExternal(path)));
+    }),
+];
+
+#[test]
+fn a_file_that_does_not_open_leaves_a_new_drawing() {
+    for (way, fail_to_open) in FAILURES {
+        let mut app = OpenCADStudio::new_for_test();
+        fail_to_open(&mut app);
+        assert!(on_start(&app), "{way}: the page is there");
+        assert_eq!(app.tabs.len(), 1, "{way}");
+
+        turn(&mut app, false);
+        fail_to_open(&mut app);
+        assert!(!on_start(&app), "{way}: an empty window");
+        assert_eq!(app.tabs.len(), 2, "{way}");
+
+        fail_to_open(&mut app);
+        assert_eq!(app.tabs.len(), 2, "{way}: beside an open drawing");
+    }
+}
+
+#[test]
+fn a_startup_dialog_does_not_stop_that_drawing() {
+    let mut app = OpenCADStudio::new_for_test();
+    turn(&mut app, false);
+    app.queue_startup_prompts();
+    assert!(app.active_modal.is_some());
+    open(&mut app, "dialog.txt");
+    assert!(!on_start(&app));
+}
+
+#[test]
+fn the_next_file_takes_the_place_of_that_drawing() {
+    let mut app = OpenCADStudio::new_for_test();
+    turn(&mut app, false);
+    open(&mut app, "refused.txt");
+    assert_eq!(app.tabs.len(), 2);
+
+    let path = file("whole.dwg");
+    let _ = app.update(Message::FileOpen(FileOpenMsg::OpenExternal(path.clone())));
+    let id = app.file_jobs.opening.as_ref().expect("a file opens").id;
+    let drawing = document::Document::from(document::CadDocument::default());
+    let caches = crate::scene::build_derived_caches_with_progress(&drawing, &|_| {}, None);
+    let opened = Box::new(("whole.dwg".into(), path.clone(), drawing, caches, None));
+    let _ = app.update(Message::DocumentFile(DocumentFileMsg::FileOpened(
+        id,
+        Ok(opened),
+    )));
+    assert_eq!(app.tabs.len(), 2, "no blank drawing beside it");
+    assert_eq!(app.tabs[1].current_path.as_deref(), Some(path.as_path()));
+    drop(app);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_file_that_waits_opens_instead_of_a_new_drawing() {
+    let mut app = OpenCADStudio::new_for_test();
+    turn(&mut app, false);
+    open(&mut app, "first.dwg");
+    open(&mut app, "second.dwg");
+    assert_eq!(app.pending.pending_opens.len(), 1);
+    fail(&mut app, false);
+    let _ = app.update(Message::Recovery(RecoveryMsg::Close));
+    assert!(app.pending.pending_opens.is_empty());
+    assert_eq!(app.tabs.len(), 1, "the second file is on its way");
 }

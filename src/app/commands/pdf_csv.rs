@@ -177,7 +177,7 @@ impl OpenCADStudio {
                 header.current_layer_name.clone()
             }
         };
-        let ops = match pdf_csv::plan_csv_ops(
+        let mut ops = match pdf_csv::plan_csv_ops(
             &self.tabs[i].scene.session.document,
             &rows,
             &current_layer,
@@ -198,6 +198,26 @@ impl OpenCADStudio {
             }
         };
 
+        // What is on a locked layer or read-only stays as it is.
+        let scene = &self.tabs[i].scene;
+        let fixed = |h: document::Handle| {
+            scene.is_layer_locked(h)
+                || scene.native_edit_disabled(h)
+                || scene.session.is_reference_only(h)
+        };
+        let planned = ops.len();
+        ops.retain(|op| match op {
+            pdf_csv::PlannedCsvOp::Delete(h) | pdf_csv::PlannedCsvOp::Replace(h, ..) => !fixed(*h),
+            pdf_csv::PlannedCsvOp::Edit(entity, _) => !fixed(entity.common().handle),
+            pdf_csv::PlannedCsvOp::Keep | pdf_csv::PlannedCsvOp::Add(..) => true,
+        });
+        let refused = planned - ops.len();
+        if refused > 0 {
+            self.command_line.push_info(&format!(
+                "PDFCSVIMPORT: {refused} object(s) are on a locked layer or read-only and stay as they are."
+            ));
+        }
+
         let enc = if used_cp949 { "CP949/EUC-KR" } else { "UTF-8" };
         if ops.iter().all(|op| matches!(op, pdf_csv::PlannedCsvOp::Keep)) {
             self.command_line.push_output(&format!(
@@ -210,6 +230,7 @@ impl OpenCADStudio {
         self.push_undo_snapshot(i, "PDFCSVIMPORT");
         let scene = &mut self.tabs[i].scene;
         let mut erase: Vec<document::Handle> = Vec::new();
+        let mut edits: Vec<document::EntityType> = Vec::new();
         let mut report = pdf_csv::CsvApplyReport::default();
         for op in ops {
             match op {
@@ -218,7 +239,13 @@ impl OpenCADStudio {
                     erase.push(h);
                     report.deleted += 1;
                 }
-                pdf_csv::PlannedCsvOp::Update(old_h, entity, hangul) => {
+                pdf_csv::PlannedCsvOp::Edit(entity, hangul) => {
+                    if hangul {
+                        pdf_csv::ensure_korean_style(&mut scene.session.document);
+                    }
+                    edits.push(entity);
+                }
+                pdf_csv::PlannedCsvOp::Replace(old_h, entity, hangul) => {
                     let layer_name = entity.common().layer.clone();
                     if !scene.session.document.layers.contains(&layer_name) {
                         let mut layer = document::tables::Layer::new(layer_name.as_str());
@@ -226,11 +253,8 @@ impl OpenCADStudio {
                         layer.color = document::types::Color::Index(7);
                         let _ = scene.session.document.layers.add(layer);
                     }
-                    if hangul && !scene.session.document.text_styles.contains("PDF Korean") {
-                        let mut style = document::tables::TextStyle::new("PDF Korean");
-                        style.handle = scene.session.document.allocate_handle();
-                        style.font_file = crate::modules::insert::pdf_import::font_file_for_hangul();
-                        let _ = scene.session.document.text_styles.add(style);
+                    if hangul {
+                        pdf_csv::ensure_korean_style(&mut scene.session.document);
                     }
                     erase.push(old_h);
                     scene.add_entity(entity);
@@ -244,11 +268,8 @@ impl OpenCADStudio {
                         layer.color = document::types::Color::Index(7);
                         let _ = scene.session.document.layers.add(layer);
                     }
-                    if hangul && !scene.session.document.text_styles.contains("PDF Korean") {
-                        let mut style = document::tables::TextStyle::new("PDF Korean");
-                        style.handle = scene.session.document.allocate_handle();
-                        style.font_file = crate::modules::insert::pdf_import::font_file_for_hangul();
-                        let _ = scene.session.document.text_styles.add(style);
+                    if hangul {
+                        pdf_csv::ensure_korean_style(&mut scene.session.document);
                     }
                     scene.add_entity(entity);
                     report.added += 1;
@@ -260,6 +281,7 @@ impl OpenCADStudio {
             erase.dedup();
             scene.erase_entities(&erase);
         }
+        report.updated += scene.update_entities(edits);
         self.tabs[i].dirty = true;
         self.refresh_properties();
 
@@ -374,5 +396,77 @@ mod tests {
         let doc = &app.tabs[i].scene.session.document;
         assert!(doc.get_entity(line_h).is_some(), "single Undo restored original entity");
         assert!(doc.entities().all(|e| !matches!(e, document::EntityType::Spline(_))));
+    }
+
+    /// An app with a text in it, and the table of its drawing with the text
+    /// corrected.
+    fn app_with_a_corrected_table() -> (OpenCADStudio, document::EntityType, String) {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let mut text = document::entities::Text::new();
+        text.value = "명 칭".to_string();
+        text.insertion_point = document::types::Vector3::new(17.0, 250.0, 0.0);
+        text.height = 2.5;
+        text.width_factor = 0.8;
+        text.common.color = document::types::Color::Index(7);
+        let scene = &mut app.tabs[i].scene;
+        let handle = scene.add_entity(document::EntityType::Text(text));
+        let before = scene.session.document.get_entity(handle).unwrap().clone();
+        let table = pdf_csv::export_entities_csv(&scene.session.document, &[], &HashMap::new());
+        let table = table.replace(",KEEP,", ",UPDATE,").replace("명 칭", "명칭");
+        (app, before, table)
+    }
+
+    #[test]
+    fn a_corrected_text_keeps_its_look_and_one_undo_takes_it_back() {
+        let (mut app, before, table) = app_with_a_corrected_table();
+        let (i, handle) = (app.active_tab, before.common().handle);
+        app.apply_pdf_csv_bytes(i, table.as_bytes());
+        let mut after = before.clone();
+        if let document::EntityType::Text(text) = &mut after {
+            text.value = "명칭".to_string();
+        }
+        let document = &app.tabs[i].scene.session.document;
+        assert_eq!(document.get_entity(handle), Some(&after));
+        assert_eq!(document.model_space_entities().count(), 1);
+
+        let _ = app.dispatch_command("U");
+        let document = &app.tabs[i].scene.session.document;
+        assert_eq!(document.get_entity(handle), Some(&before));
+    }
+
+    #[test]
+    fn a_text_on_a_locked_layer_stays_and_the_command_says_so() {
+        let (mut app, before, table) = app_with_a_corrected_table();
+        let (i, handle) = (app.active_tab, before.common().handle);
+        let document = &mut app.tabs[i].scene.session.document;
+        document.layers.get_mut("0").unwrap().lock();
+        app.tabs[i].dirty = false;
+        let line = format!(
+            "handle,action,entity_type,x1,y1,x2,y2\n{:X},",
+            handle.value()
+        );
+        // Correct it, erase it, or make another object of it.
+        for table in [
+            table,
+            line.clone() + "DELETE,MTEXT,,,,\n",
+            line + "UPDATE,LINE,0,0,1,1\n",
+        ] {
+            app.command_line.history.clear();
+            app.apply_pdf_csv_bytes(i, table.as_bytes());
+            let document = &app.tabs[i].scene.session.document;
+            assert_eq!(document.get_entity(handle), Some(&before));
+            assert_eq!(document.model_space_entities().count(), 1);
+            let said = |text: &str| {
+                app.command_line
+                    .history
+                    .iter()
+                    .any(|h| h.text.contains(text))
+            };
+            assert!(said("0 updated, 0 added, 0 deleted"));
+            assert!(said("1 object(s) are on a locked layer"));
+            assert!(!app.tabs[i].dirty, "nothing changed");
+        }
     }
 }

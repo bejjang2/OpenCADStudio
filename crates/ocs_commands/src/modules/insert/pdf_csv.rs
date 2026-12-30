@@ -12,9 +12,10 @@ use document::entities::{
     Arc, AttachmentPoint, Circle, Line, LwPolyline, LwVertex, MText, Spline,
 };
 use document::types::{Color, Handle, LineWeight, Vector2, Vector3};
-use document::{CadDocument, EntityType};
+use document::{Document, EntityType};
 
 use super::csv_cell::{guard, unguard};
+use super::csv_edit::edit;
 use crate::scene::model::pdf_vector::{compose_hangul_nfc, is_hangul};
 
 /// Column header written to exported review tables (UTF-8 BOM prepended).
@@ -86,7 +87,7 @@ pub struct CsvRow {
     pub end_angle_deg: Option<f64>,
     /// `[x, y, bulge]` triples (`bulge == 0.0` for straight segments or splines).
     pub points: Vec<[f64; 3]>,
-    pub closed: bool,
+    pub closed: Option<bool>,
     pub rotation_deg: Option<f64>,
     pub height: Option<f64>,
     pub source_note: String,
@@ -129,7 +130,7 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
-fn fmt_num(v: f64) -> String {
+pub(super) fn fmt_num(v: f64) -> String {
     let rounded = (v * 1_000_000.0).round() / 1_000_000.0;
     if rounded == 0.0 {
         "0".to_string()
@@ -138,7 +139,7 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
-fn fmt_color(color: Color) -> String {
+pub(super) fn fmt_color(color: Color) -> String {
     match color {
         Color::Rgb { r, g, b } => format!("{r},{g},{b}"),
         Color::Index(1) => "255,0,0".to_string(),
@@ -180,7 +181,7 @@ fn fmt_poly_points(pts: impl Iterator<Item = (f64, f64, f64)>) -> String {
 /// Export drawing entities (or all supported model-space entities if `handles`
 /// is empty) to an Excel-compatible UTF-8 BOM CSV string.
 pub fn export_entities_csv(
-    doc: &CadDocument,
+    doc: &Document,
     handles: &[Handle],
     notes: &HashMap<Handle, String>,
 ) -> String {
@@ -190,7 +191,7 @@ pub fn export_entities_csv(
 /// Export drawing entities and also return the exact number of exported rows
 /// (unaffected by multiline `MTEXT` newlines inside quoted fields).
 pub fn export_entities_csv_with_count(
-    doc: &CadDocument,
+    doc: &Document,
     handles: &[Handle],
     notes: &HashMap<Handle, String>,
 ) -> (String, usize) {
@@ -544,7 +545,7 @@ fn parse_handle(raw: &str) -> Result<Option<u64>, String> {
     })
 }
 
-fn parse_color_rgb(raw: &str) -> Result<Option<[u8; 3]>, String> {
+pub(super) fn parse_color_rgb(raw: &str) -> Result<Option<[u8; 3]>, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Ok(None);
@@ -732,7 +733,8 @@ pub fn parse_csv_rows(raw: &str) -> Result<Vec<CsvRow>, Vec<CsvError>> {
             }
         };
         let closed_s = get(fields, "closed").trim().to_ascii_lowercase();
-        let closed = matches!(closed_s.as_str(), "true" | "1" | "yes" | "y");
+        let closed =
+            (!closed_s.is_empty()).then(|| matches!(closed_s.as_str(), "true" | "1" | "yes" | "y"));
 
         let mut num_err = false;
         let mut pnum = |col: &str| -> Option<f64> {
@@ -802,7 +804,10 @@ pub fn parse_csv_rows(raw: &str) -> Result<Vec<CsvRow>, Vec<CsvError>> {
     }
 }
 
-fn build_entity(row: &CsvRow, default_layer: &str) -> Result<(EntityType, bool), CsvError> {
+pub(super) fn build_entity(
+    row: &CsvRow,
+    default_layer: &str,
+) -> Result<(EntityType, bool), CsvError> {
     let err = |msg: &str| CsvError {
         line_no: row.line_no,
         message: msg.to_string(),
@@ -851,7 +856,7 @@ fn build_entity(row: &CsvRow, default_layer: &str) -> Result<(EntityType, bool),
                 return Err(err("LWPOLYLINE requires at least 2 points"));
             }
             let mut pl = LwPolyline::new();
-            pl.is_closed = row.closed;
+            pl.is_closed = row.closed.unwrap_or(false);
             for &[x, y, bulge] in &row.points {
                 let mut v = LwVertex::new(Vector2::new(x, y));
                 v.bulge = bulge;
@@ -888,7 +893,7 @@ fn build_entity(row: &CsvRow, default_layer: &str) -> Result<(EntityType, bool),
             sp.knots = knots;
             sp.weights = Vec::new();
             sp.flags.planar = true;
-            sp.flags.closed = row.closed;
+            sp.flags.closed = row.closed.unwrap_or(false);
             EntityType::Spline(sp)
         }
         CsvEntityKind::MText => {
@@ -928,19 +933,21 @@ fn build_entity(row: &CsvRow, default_layer: &str) -> Result<(EntityType, bool),
     Ok((entity, needs_hangul_style))
 }
 
-/// A validated CSV operation ready to apply against a `CadDocument` or `Scene`.
+/// A validated CSV operation ready to apply against a `Document` or `Scene`.
 pub enum PlannedCsvOp {
     Keep,
     Delete(Handle),
+    /// `(edited_entity, needs_hangul_style)`, under the handle it has.
+    Edit(EntityType, bool),
     /// `(old_handle, replacement_entity, needs_hangul_style)`
-    Update(Handle, EntityType, bool),
+    Replace(Handle, EntityType, bool),
     /// `(new_entity, needs_hangul_style)`
     Add(EntityType, bool),
 }
 
 /// Validate every CSV row against `doc` without mutating it.
 pub fn plan_csv_ops(
-    doc: &CadDocument,
+    doc: &Document,
     rows: &[CsvRow],
     default_layer: &str,
 ) -> Result<Vec<PlannedCsvOp>, Vec<CsvError>> {
@@ -975,15 +982,22 @@ pub fn plan_csv_ops(
                     });
                     continue;
                 }
-                if doc.get_entity(h).is_none() {
+                let Some(old) = doc.get_entity(h) else {
                     errors.push(CsvError {
                         line_no: row.line_no,
                         message: format!("handle {:X} not found in drawing", h.value()),
                     });
                     continue;
-                }
-                match build_entity(row, default_layer) {
-                    Ok((entity, hangul)) => ops.push(PlannedCsvOp::Update(h, entity, hangul)),
+                };
+                let op = match edit(doc, old, row) {
+                    Ok(Some((entity, _))) if entity == *old => Ok(PlannedCsvOp::Keep),
+                    Ok(Some((entity, hangul))) => Ok(PlannedCsvOp::Edit(entity, hangul)),
+                    Ok(None) => build_entity(row, default_layer)
+                        .map(|(entity, hangul)| PlannedCsvOp::Replace(h, entity, hangul)),
+                    Err(e) => Err(e),
+                };
+                match op {
+                    Ok(op) => ops.push(op),
                     Err(e) => errors.push(e),
                 }
             }
@@ -1000,29 +1014,31 @@ pub fn plan_csv_ops(
     }
 }
 
+/// Adds the text style of Hangul text whose own font cannot show it.
+pub fn ensure_korean_style(doc: &mut Document) {
+    if !doc.text_styles.contains("PDF Korean") {
+        let mut style = document::tables::TextStyle::new("PDF Korean");
+        style.handle = doc.allocate_handle();
+        style.font_file = crate::modules::insert::pdf_import::font_file_for_hangul();
+        let _ = doc.text_styles.add(style);
+    }
+}
+
 /// Atomically validate and apply parsed CSV override rows to `doc`.
 /// On any validation error, `doc` is left completely untouched.
 pub fn apply_csv_rows(
-    doc: &mut CadDocument,
+    doc: &mut Document,
     rows: &[CsvRow],
     default_layer: &str,
 ) -> Result<CsvApplyReport, Vec<CsvError>> {
     let ops = plan_csv_ops(doc, rows, default_layer)?;
 
-    let ensure_layer = |doc: &mut CadDocument, name: &str| {
+    let ensure_layer = |doc: &mut Document, name: &str| {
         if !doc.layers.contains(name) {
             let mut layer = document::tables::Layer::new(name);
             layer.handle = doc.allocate_handle();
             layer.color = Color::Index(7);
             let _ = doc.layers.add(layer);
-        }
-    };
-    let ensure_korean_style = |doc: &mut CadDocument| {
-        if !doc.text_styles.contains("PDF Korean") {
-            let mut style = document::tables::TextStyle::new("PDF Korean");
-            style.handle = doc.allocate_handle();
-            style.font_file = crate::modules::insert::pdf_import::font_file_for_hangul();
-            let _ = doc.text_styles.add(style);
         }
     };
 
@@ -1034,7 +1050,17 @@ pub fn apply_csv_rows(
                 doc.remove_entity(h);
                 report.deleted += 1;
             }
-            PlannedCsvOp::Update(old_h, mut entity, hangul) => {
+            PlannedCsvOp::Edit(entity, hangul) => {
+                ensure_layer(doc, &entity.common().layer.clone());
+                if hangul {
+                    ensure_korean_style(doc);
+                }
+                if let Some(slot) = doc.get_entity_mut(entity.common().handle) {
+                    *slot = entity;
+                }
+                report.updated += 1;
+            }
+            PlannedCsvOp::Replace(old_h, mut entity, hangul) => {
                 ensure_layer(doc, &entity.common().layer.clone());
                 if hangul {
                     ensure_korean_style(doc);
@@ -1065,7 +1091,7 @@ mod tests {
 
     #[test]
     fn exports_utf8_bom_csv_and_round_trips_korean_and_geometry() {
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         let mut line = Line::new();
         line.start = Vector3::new(0.0, 0.0, 0.0);
         line.end = Vector3::new(10.0, 0.0, 0.0);
@@ -1095,7 +1121,7 @@ mod tests {
 
     #[test]
     fn applies_update_delete_and_add_atomically() {
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         let mut pl = LwPolyline::new();
         pl.common.handle = doc.allocate_handle();
         pl.add_vertex(LwVertex::new(Vector2::new(0.0, 0.0)));
@@ -1133,7 +1159,7 @@ mod tests {
 
     #[test]
     fn invalid_row_reports_line_and_leaves_document_unchanged() {
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         let mut line = Line::new();
         line.start = Vector3::new(0.0, 0.0, 0.0);
         line.end = Vector3::new(1.0, 0.0, 0.0);
@@ -1155,7 +1181,7 @@ mod tests {
 
     #[test]
     fn lwpolyline_bulge_and_spline_knots_round_trip_cleanly() {
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         let mut pl = LwPolyline::new();
         pl.common.handle = doc.allocate_handle();
         let mut v0 = LwVertex::new(Vector2::new(0.0, 0.0));
@@ -1198,7 +1224,7 @@ mod tests {
 
     #[test]
     fn duplicate_handle_and_multiline_export_count_are_validated() {
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         let mut mt = MText::new();
         mt.common.handle = doc.allocate_handle();
         mt.value = "첫째줄\n둘째줄\n셋째줄".to_string();
@@ -1240,8 +1266,8 @@ mod tests {
     }
 
     /// A drawing with a text of handle 1E5 on layer 01.
-    fn doc_with_text(value: &str) -> CadDocument {
-        let mut doc = CadDocument::new();
+    fn doc_with_text(value: &str) -> Document {
+        let mut doc = Document::new();
         let mut mt = MText::new();
         mt.common.handle = Handle::new(0x1E5);
         mt.common.layer = "01".to_string();

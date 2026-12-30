@@ -985,6 +985,21 @@ fn is_korean_font_name(font: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+/// Whether the font a text style names, by file or by family, shows Hangul. One
+/// that is not installed is judged by its name.
+pub(super) fn font_shows_hangul(font: &str) -> bool {
+    use crate::scene::text::sysfont::{family_for_reference, with_face_data};
+    is_korean_font_name(font)
+        || family_for_reference(font)
+            .and_then(|family| {
+                with_face_data(&family, |data, index| {
+                    ttf_parser::Face::parse(data, index)
+                        .is_ok_and(|face| face.glyph_index('가').is_some())
+                })
+            })
+            .unwrap_or(false)
+}
+
 /// Resolve the best available Hangul-capable font file for PDF/CSV imported text.
 pub fn font_file_for_hangul() -> String {
     font_file_for_script("Text", true)

@@ -301,6 +301,7 @@ pub fn trace_rgba(rgba: &[u8], width: usize, height: usize, opts: &TraceOptions)
   - 가져오기 시 **UTF-8(BOM 포함/미포함) + CP949/EUC-KR** 자동 판별 디코딩(`encoding_rs::EUC_KR`), `SPLINE` 표준 clamped uniform B-spline 매듭 벡터(`knots`) 및 `planar`/`closed` 플래그 자동 생성, `ARC` 각도 `[0, 2π)` 정규화
   - 모든 `text` / `layer` / `source_note`를 **Unicode NFC**로 정규화하고, 한글 `MTEXT`에 한글 지원 스타일(`PDF Korean`) 자동 부여
   - 엑셀에서 열고 저장해도 값이 바뀌지 않도록 핸들은 `0x1E5` 꼴로 쓰고, 엑셀이 숫자·날짜·수식으로 바꿀 `text`·`layer`는 앞에 `'`를 붙임(`3-1` → `'3-1`, [`csv_cell.rs`](../crates/ocs_commands/src/modules/insert/csv_cell.rs)). `KEEP` 행은 쓰지 않으므로 검사하지 않음
+  - `UPDATE`는 같은 종류의 객체면 바뀐 칸만 제자리에서 고침([`csv_edit.rs`](../crates/ocs_commands/src/modules/insert/csv_edit.rs)). 글꼴·정렬·폭 비율·선 종류·핸들처럼 표에 없는 것은 그대로 남고, 종류를 바꾸면 새로 만들어 교체함
 - **원자적 검증 & Undo**: 중복 핸들 수정·음수 반지름/높이·존재하지 않는 핸들 등 어느 한 행이라도 오류가 있으면 `line N:` 오류를 출력하고 도면을 전혀 수정하지 않습니다. 모두 `KEEP`이면 Undo/dirty를 건드리지 않으며, 변경 시 **단 1회의 `Undo` 스냅샷**으로 반영합니다.
 
 ---
